@@ -86,6 +86,22 @@ func TestGetTokenFromSubject(t *testing.T) {
 	}
 }
 
+// The server rejects a SUB on an invalid subject and nats.go then closes the connection, taking down every listener sharing it.
+func TestServiceObservation_ValidateTopic(t *testing.T) {
+	for topic, valid := range map[string]bool{
+		"svc.latency":   true,
+		"svc.*.latency": true,
+		"svc.>":         true,
+		"svc.>.latency": false,
+		"svc..latency":  false,
+	} {
+		config := &ServiceObsConfig{ID: "id", ServiceName: "svc", Topic: topic}
+		if err := config.Validate(); (err == nil) != valid {
+			t.Errorf("topic %q: Validate() = %v, want valid %v", topic, err, valid)
+		}
+	}
+}
+
 func TestServiceObservation_Load(t *testing.T) {
 	sc := st.NewSuperCluster(t)
 	defer sc.Shutdown()

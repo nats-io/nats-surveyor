@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"github.com/fsnotify/fsnotify"
@@ -199,6 +200,8 @@ func (o *ServiceObsConfig) Validate() error {
 
 	if o.Topic == "" {
 		errs = append(errs, "topic is required")
+	} else if !server.IsValidSubject(o.Topic) {
+		errs = append(errs, "topic is not a valid subject")
 	}
 	if o.ExternalAccountConfig != nil {
 		topicTokens := strings.Split(o.Topic, ".")

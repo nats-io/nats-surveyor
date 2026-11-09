@@ -68,6 +68,36 @@ func TestJetStream_Load(t *testing.T) {
 	}
 }
 
+func TestJetStream_ValidateSubjects(t *testing.T) {
+	config := &JSAdvisoryConfig{
+		ID:          "id",
+		AccountName: "acc",
+		ExternalAccountConfig: &JSAdvisoriesExternalAccountConfig{
+			MetricsSubject:               "metric.*.>",
+			MetricsAccountTokenPosition:  2,
+			AdvisorySubject:              "advisory.*.>",
+			AdvisoryAccountTokenPosition: 2,
+		},
+	}
+	if err := config.Validate(); err != nil {
+		t.Fatalf("valid subjects rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		metrics, advisory, want, notWant string
+	}{
+		{"metric.*.>.x", "advisory.*.>", "metrics_subject is not a valid subject", "advisory_subject is not a valid subject"},
+		{"metric.*.>", "advisory.*.>.x", "advisory_subject is not a valid subject", "metrics_subject is not a valid subject"},
+	} {
+		config.ExternalAccountConfig.MetricsSubject = tc.metrics
+		config.ExternalAccountConfig.AdvisorySubject = tc.advisory
+		err := config.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.notWant) {
+			t.Errorf("metrics %q, advisory %q: Validate() = %v, want error containing only %q", tc.metrics, tc.advisory, err, tc.want)
+		}
+	}
+}
+
 func TestJetStream_limitJSSubject(t *testing.T) {
 	tests := [][]string{
 		{"$JS.API.STREAM.CREATE.ORDERS", "$JS.API.STREAM.CREATE"},
