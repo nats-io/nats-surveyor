@@ -1500,6 +1500,9 @@ func TestSurveyor_Concurrent(t *testing.T) {
 // A config file or directory that cannot be loaded must not stop the rest of
 // the config directory from loading.
 func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read the unreadable directory")
+	}
 	js := st.NewJetStreamServer(t)
 	defer js.Shutdown()
 
@@ -1559,14 +1562,213 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 		t.Errorf("loaded observations %v, want %v", got, wantObs)
 	}
 	for _, failing := range []string{
-		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badcreds.json"),
-		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badcreds.json"),
+		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badcreds.json"), filepath.Join(advDir, "e_unreadable"),
+		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badcreds.json"), filepath.Join(obsDir, "e_unreadable"),
 	} {
 		if !slices.ContainsFunc(logs.AllEntries(), func(e *logrus.Entry) bool {
-			return e.Level == logrus.WarnLevel && strings.Contains(e.Message, failing)
+			return e.Level == logrus.ErrorLevel && strings.Contains(e.Message, failing)
 		}) {
-			t.Errorf("no warning logged for %s", failing)
+			t.Errorf("no error logged for %s", failing)
 		}
+	}
+	// a_invalid, c_badcreds and the unreadable directory
+	if got := ptu.ToFloat64(s.JetStreamAdvisoryManager().metrics.jsAdvisoryFailedConfigs); got != 3 {
+		t.Errorf("failed advisory configs = %v, want 3", got)
+	}
+	if got := ptu.ToFloat64(s.ServiceObservationManager().metrics.observationFailedConfigs); got != 3 {
+		t.Errorf("failed observation configs = %v, want 3", got)
+	}
+
+	s.Stop()
+	if got := ptu.ToFloat64(s.JetStreamAdvisoryManager().metrics.jsAdvisoryFailedConfigs) + ptu.ToFloat64(s.ServiceObservationManager().metrics.observationFailedConfigs); got != 0 {
+		t.Errorf("failed configs after stop = %v, want 0", got)
+	}
+}
+
+// A config file that failed to load is counted until it loads or is removed.
+func TestSurveyor_FailedConfigsFollowFileChanges(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	opts.JetStreamConfigDir = t.TempDir()
+	opts.ObservationConfigDir = t.TempDir()
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	for _, w := range []struct {
+		dir, valid    string
+		failedConfigs *Gauge
+	}{
+		{opts.JetStreamConfigDir, `{"name":"a","username":"a","password":"a"}`, s.JetStreamAdvisoryManager().metrics.jsAdvisoryFailedConfigs},
+		{opts.ObservationConfigDir, `{"name":"a","topic":"a.topic","username":"a","password":"a"}`, s.ServiceObservationManager().metrics.observationFailedConfigs},
+	} {
+		path := filepath.Join(w.dir, "c.json")
+		write := func(content string) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+		}
+		waitFor := func(want float64) {
+			t.Helper()
+			eventually(t, func() (string, error) {
+				if got := ptu.ToFloat64(w.failedConfigs); got != want {
+					return fmt.Sprintf("waiting for %v failed configs in %s", want, w.dir), fmt.Errorf("got %v", got)
+				}
+				return "", nil
+			}, 5*time.Second, 10*time.Millisecond)
+		}
+		write(`{}`)
+		waitFor(1)
+		write(w.valid)
+		waitFor(0)
+		write(`{}`)
+		waitFor(1)
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("remove config: %v", err)
+		}
+		waitFor(0)
+
+		// renaming a file away is the usual way to disable it
+		write(`{}`)
+		waitFor(1)
+		if err := os.Rename(path, path+".disabled"); err != nil {
+			t.Fatalf("rename config: %v", err)
+		}
+		waitFor(0)
+
+		// a directory moved away takes its files along
+		sub := filepath.Join(w.dir, "sub")
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatalf("create dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "c.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		waitFor(1)
+		if err := os.Rename(sub, filepath.Join(t.TempDir(), "moved")); err != nil {
+			t.Fatalf("move dir: %v", err)
+		}
+		waitFor(0)
+	}
+}
+
+// The failed-config count drops a path that is gone, also when kqueue reports
+// the rename together with a write, or when a load in flight while the watcher
+// stopped recorded it after the stop.
+func TestSurveyor_FailedConfigsDropGonePaths(t *testing.T) {
+	s, err := NewSurveyor(getTestOptions())
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "gone.json")
+	for name, w := range map[string]struct {
+		configErrors       *configErrors
+		handleWatcherEvent func(fsnotify.Event) error
+		start              func() error
+		stop               func()
+	}{
+		"advisories":   {s.jsAdvisoryFSWatcher.configErrors, s.jsAdvisoryFSWatcher.handleWatcherEvent, s.jsAdvisoryFSWatcher.start, s.jsAdvisoryFSWatcher.stop},
+		"observations": {s.serviceObsFSWatcher.configErrors, s.serviceObsFSWatcher.handleWatcherEvent, s.serviceObsFSWatcher.start, s.serviceObsFSWatcher.stop},
+	} {
+		w.configErrors.record(path, errors.New("invalid config"))
+		_ = w.handleWatcherEvent(fsnotify.Event{Name: path, Op: fsnotify.Write | fsnotify.Rename})
+		if got := ptu.ToFloat64(w.configErrors.gauge); got != 0 {
+			t.Errorf("%s: failed configs after a rename = %v, want 0", name, got)
+		}
+
+		w.stop()
+		w.configErrors.record(path, errors.New("manager is stopped"))
+		if err := w.start(); err != nil {
+			t.Fatalf("%s: start watcher: %v", name, err)
+		}
+		if got := ptu.ToFloat64(w.configErrors.gauge); got != 0 {
+			t.Errorf("%s: failed configs recorded before a start = %v, want 0", name, got)
+		}
+		w.stop()
+	}
+}
+
+// Each listener reports whether its connection is connected, so a listener
+// that runs but receives nothing can be alerted on.
+func TestSurveyor_ListenerConnectedMetrics(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	defer ns.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = ns.ClientURL()
+	opts.DisableHTTPServer = true
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	am, om := s.JetStreamAdvisoryManager(), s.ServiceObservationManager()
+	adv := &JSAdvisoryConfig{ID: "adv", AccountName: "acc", Credentials: "../test/myuser.creds"}
+	if err := am.Set(adv); err != nil {
+		t.Fatalf("set advisory: %v", err)
+	}
+	if err := om.Set(&ServiceObsConfig{ID: "obs", ServiceName: "svc", Topic: "svc.latency", Credentials: "../test/myuser.creds"}); err != nil {
+		t.Fatalf("set observation: %v", err)
+	}
+	if err := ptu.GatherAndCompare(s, strings.NewReader(`
+# HELP nats_jetstream_advisory_listener_connected Whether the connection of a JetStream Advisory listener is connected (1) or not (0)
+# TYPE nats_jetstream_advisory_listener_connected gauge
+nats_jetstream_advisory_listener_connected{account="acc",listener_id="adv"} 1
+`), "nats_jetstream_advisory_listener_connected"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ptu.GatherAndCompare(s, strings.NewReader(`
+# HELP nats_latency_observation_listener_connected Whether the connection of a Service Latency listener is connected (1) or not (0)
+# TYPE nats_latency_observation_listener_connected gauge
+nats_latency_observation_listener_connected{listener_id="obs",service="svc"} 1
+`), "nats_latency_observation_listener_connected"); err != nil {
+		t.Fatal(err)
+	}
+
+	ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if ptu.ToFloat64(am) != 0 || ptu.ToFloat64(om) != 0 {
+			return "waiting for the listeners to report the disconnect", errors.New("still connected")
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	if err := am.Delete("adv"); err != nil {
+		t.Fatalf("delete advisory: %v", err)
+	}
+	if err := om.Delete("obs"); err != nil {
+		t.Fatalf("delete observation: %v", err)
+	}
+	if n := ptu.CollectAndCount(am) + ptu.CollectAndCount(om); n != 0 {
+		t.Fatalf("%d series left after deleting the listeners", n)
+	}
+}
+
+// A const label named like a label of a listener metric would make the
+// registration panic.
+func TestSurveyor_ConstLabelID(t *testing.T) {
+	opts := getTestOptions()
+	opts.ConstLabels = prometheus.Labels{"id": "x"}
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if _, err := s.Gather(); err != nil {
+		t.Fatalf("gather error: %v", err)
 	}
 }
 

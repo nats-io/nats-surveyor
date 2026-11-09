@@ -157,6 +157,7 @@ func NewSurveyor(opts *Options) (*Surveyor, error) {
 	jsAdvisoryMetrics := NewJetStreamAdvisoryMetrics(promRegistry, opts.ConstLabels)
 	jsAdvisoryManager := NewJetStreamAdvisoryManager(opts.Provider, opts.Logger, jsAdvisoryMetrics)
 	jsFsWatcher := newJetStreamAdvisoryFSWatcher(opts.Logger, jsAdvisoryManager)
+	promRegistry.MustRegister(serviceObsManager, jsAdvisoryManager)
 
 	return &Surveyor{
 		connProvider:        opts.Provider,

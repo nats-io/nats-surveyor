@@ -1,6 +1,14 @@
 package surveyor
 
 import (
+	"context"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
@@ -322,4 +330,97 @@ func (h *HistogramVec) ConstLabels() prometheus.Labels {
 
 func (h *HistogramVec) Desc() *prometheus.Desc {
 	return prometheus.NewDesc(h.name, h.help, h.labelNames, h.constLabels)
+}
+
+// listenerConn is a listener's connection with the labels of its connected metric.
+type listenerConn struct {
+	conn  Conn
+	id    string
+	label string
+}
+
+// maxConnectedWait is how long a scrape waits to learn whether listeners are
+// connected.
+const maxConnectedWait = 500 * time.Millisecond
+
+// collectConnected reports whether each listener's connection is connected (1)
+// or not (0). IsConnected waits while nats.go dials a reconnect, which includes
+// a DNS lookup without a timeout. So the connections are checked concurrently,
+// and one that does not answer within maxConnectedWait is not connected.
+func collectConnected(ch chan<- prometheus.Metric, gauge *GaugeVec, listeners []listenerConn) {
+	desc := gauge.Desc()
+	ctx, cancel := context.WithTimeout(context.Background(), maxConnectedWait)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, l := range listeners {
+		wg.Go(func() {
+			connected := make(chan bool, 1)
+			go func() { connected <- l.conn.IsConnected() }()
+			value := 0.0
+			select {
+			case c := <-connected:
+				if c {
+					value = 1
+				}
+			case <-ctx.Done():
+			}
+			ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, value, labelValue(l.id), labelValue(l.label))
+		})
+	}
+	// the registry closes ch once Collect returns
+	wg.Wait()
+}
+
+// labelValue quotes a value that is not valid UTF-8, such as a file path,
+// which would fail the scrape. Unlike replacing the invalid bytes, quoting
+// keeps two such values apart.
+func labelValue(v string) string {
+	if utf8.ValidString(v) {
+		return v
+	}
+	return strconv.Quote(v)
+}
+
+// configErrors counts the config files in a watched directory that failed to
+// load, until they load or are removed.
+type configErrors struct {
+	mu    sync.Mutex
+	paths map[string]struct{}
+	gauge *Gauge
+}
+
+func newConfigErrors(gauge *Gauge) *configErrors {
+	return &configErrors{paths: map[string]struct{}{}, gauge: gauge}
+}
+
+func (c *configErrors) record(path string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.paths[path] = struct{}{}
+	} else {
+		delete(c.paths, path)
+	}
+	c.gauge.Set(float64(len(c.paths)))
+}
+
+// reset forgets all paths, as the next walk of the directory records them again.
+func (c *configErrors) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.paths)
+	c.gauge.Set(0)
+}
+
+// forget drops path and, if it is a directory, the files under it.
+func (c *configErrors) forget(path string) {
+	dir := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p := range c.paths {
+		if p == path || strings.HasPrefix(p, dir) {
+			delete(c.paths, p)
+		}
+	}
+	c.gauge.Set(float64(len(c.paths)))
 }
