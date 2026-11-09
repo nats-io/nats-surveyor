@@ -304,6 +304,9 @@ type JSAdvisoryConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -451,6 +454,9 @@ func (o *jsAdvisoryListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	return natsCtx
@@ -501,6 +507,9 @@ func (o *jsAdvisoryListener) Start() error {
 	o.subAdvisory = subAdvisory
 	o.subMetric = subMetric
 	o.logger.Infof("started JetStream advisory for id: %s, account name: %s, advisory topic: %s, metric topic: %s", o.config.ID, o.config.AccountName, api.JSAdvisoryPrefix, api.JSMetricPrefix)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("JetStream advisory for id: %s, account name: %s is not connected yet, retrying in the background", o.config.ID, o.config.AccountName)
+	}
 	o.metrics.jsAdvisoriesGauge.Inc()
 	return nil
 }

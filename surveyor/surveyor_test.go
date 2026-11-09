@@ -873,6 +873,80 @@ func TestSurveyor_NoServer(t *testing.T) {
 	}
 }
 
+// A listener started earlier with the statz credentials leaves a connection
+// that keeps retrying in the pool, which Start must not share: the statz
+// connection still fails fast.
+func TestSurveyor_NoServerWithListenerConn(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	port := ns.Addr().(*net.TCPAddr).Port
+	ns.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = fmt.Sprintf("nats://127.0.0.1:%d", port)
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	am := s.JetStreamAdvisoryManager()
+	am.Start()
+	defer am.Stop()
+	if err := am.Set(&JSAdvisoryConfig{ID: "id", AccountName: "acc", Credentials: st.SystemCreds}); err != nil {
+		t.Fatalf("Set while the server is unreachable: %v", err)
+	}
+
+	err = s.Start()
+	defer s.Stop()
+	if err == nil {
+		t.Fatal("Start succeeded without a connection")
+	}
+}
+
+// An embedder that asks for RetryOnFailedConnect in Options.NATSOpts gets a
+// Start that succeeds while NATS is down, and statz recovers once it is back.
+func TestSurveyor_StartWithRetryOnFailedConnect(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	port := ns.Addr().(*net.TCPAddr).Port
+	ns.Shutdown()
+	ns.WaitForShutdown()
+
+	opts := getTestOptions()
+	opts.URLs = fmt.Sprintf("nats://127.0.0.1:%d", port)
+	opts.DisableHTTPServer = true
+	opts.PollTimeout = 500 * time.Millisecond
+	opts.NATSOpts = []nats.Option{nats.RetryOnFailedConnect(true), nats.ReconnectWait(50 * time.Millisecond)}
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start while the server is unreachable: %v", err)
+	}
+	defer s.Stop()
+
+	ns = st.NewSingleServerOnPort(t, port)
+	defer ns.Shutdown()
+
+	gauge := func(name string) float64 {
+		mfs, err := s.Gather()
+		if err != nil {
+			t.Fatalf("gather: %v", err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+				return mf.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		return 0
+	}
+	eventually(t, func() (string, error) {
+		up, surveyed := gauge("nats_up"), gauge("nats_survey_surveyed_count")
+		if up != 1 || surveyed < 1 {
+			return "waiting for statz to recover", fmt.Errorf("nats_up=%v surveyed=%v", up, surveyed)
+		}
+		return "", nil
+	}, 15*time.Second, 250*time.Millisecond)
+}
+
 func TestSurveyor_NoSystemAccount(t *testing.T) {
 	ns := st.StartBasicServer()
 	defer ns.Shutdown()
@@ -1052,12 +1126,12 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 
 	// each failing entry sorts before a valid one, which an aborted walk
 	// would leave unloaded
-	setUpDir := func(good, badAuth string) (string, []string) {
+	setUpDir := func(good, missingCreds string) (string, []string) {
 		dir := t.TempDir()
 		for name, content := range map[string]string{
 			"a_invalid.json":    `{}`,
 			"b_good.json":       good,
-			"c_badauth.json":    badAuth,
+			"c_badcreds.json":   missingCreds,
 			"d_good.json":       good,
 			"f_sub/g_good.json": good,
 		} {
@@ -1080,8 +1154,8 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 			filepath.Join(dir, "f_sub", "g_good.json"),
 		}
 	}
-	advDir, wantAdv := setUpDir(`{"name":"a","username":"a","password":"a"}`, `{"name":"z","username":"z","password":"z"}`)
-	obsDir, wantObs := setUpDir(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`, `{"name":"z","topic":"z.topic","username":"z","password":"z"}`)
+	advDir, wantAdv := setUpDir(`{"name":"a","username":"a","password":"a"}`, `{"name":"z","credential":"missing.creds"}`)
+	obsDir, wantObs := setUpDir(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`, `{"name":"z","topic":"z.topic","credential":"missing.creds"}`)
 
 	logger, logs := logtest.NewNullLogger()
 	opts := getTestOptions()
@@ -1106,8 +1180,8 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 		t.Errorf("loaded observations %v, want %v", got, wantObs)
 	}
 	for _, failing := range []string{
-		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badauth.json"),
-		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badauth.json"),
+		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badcreds.json"),
+		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badcreds.json"),
 	} {
 		if !slices.ContainsFunc(logs.AllEntries(), func(e *logrus.Entry) bool {
 			return e.Level == logrus.WarnLevel && strings.Contains(e.Message, failing)
@@ -1540,4 +1614,24 @@ func parseLabels(line string) (string, map[string]string) {
 		labels[key] = value
 	}
 	return metric, labels
+}
+
+func TestIsNetworkError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nats.ErrNoServers, true},
+		{io.EOF, true},
+		{fmt.Errorf("connect: %w", &net.OpError{Op: "dial", Err: errors.New("connection refused")}), true},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
+		{&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")}, false},
+		{x509.UnknownAuthorityError{}, false},
+		{nats.ErrAuthorization, false},
+		{nats.ErrMaxConnectionsExceeded, false},
+	} {
+		if got := isNetworkError(tc.err); got != tc.want {
+			t.Errorf("isNetworkError(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
 }

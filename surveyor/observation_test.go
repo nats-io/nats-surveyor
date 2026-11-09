@@ -29,6 +29,7 @@ import (
 	"github.com/nats-io/nuid"
 	"github.com/prometheus/client_golang/prometheus"
 	ptu "github.com/prometheus/client_golang/prometheus/testutil"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 const (
@@ -169,6 +170,8 @@ func TestServiceObservation_Load(t *testing.T) {
 
 	opt := getTestOptions()
 	opt.URLs = sc.ClientURL()
+	var logs *logtest.Hook
+	opt.Logger, logs = logtest.NewNullLogger()
 	registry := prometheus.NewRegistry()
 	metrics := NewServiceObservationMetrics(registry, nil)
 	cp := newSurveyorConnPool(opt, registry)
@@ -205,10 +208,18 @@ func TestServiceObservation_Load(t *testing.T) {
 	if err != nil {
 		t.Fatalf("observation listener error: %s", err)
 	}
+	// rejected credentials leave the connection retrying in the background
 	err = obs.Start()
-	if err.Error() != "nats connection failed for id: testdata/badobs/badauth.json, service name: testing, error: nats: Authorization Violation" {
-		t.Fatalf("observation load error does not match expected error: %s", err)
+	if err != nil {
+		t.Fatalf("observation start error: %s", err)
 	}
+	if obs.conn.IsConnected() {
+		t.Fatal("observation connected with rejected credentials")
+	}
+	if countLogs(logs, "not connected yet") != 1 {
+		t.Fatal("no warning that the observation started without a connection")
+	}
+	obs.Stop()
 }
 
 func TestServiceObservation_Handle(t *testing.T) {

@@ -170,6 +170,9 @@ type ServiceObsConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -302,6 +305,9 @@ func (o *serviceObsListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	// legacy Credentials field
@@ -344,6 +350,9 @@ func (o *serviceObsListener) Start() error {
 	o.sub = sub
 	o.metrics.observationsGauge.Inc()
 	o.logger.Infof("started service observation for id: %s, service name: %s, topic: %s", o.config.ID, o.config.ServiceName, o.config.Topic)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("service observation for id: %s, service name: %s is not connected yet, retrying in the background", o.config.ID, o.config.ServiceName)
+	}
 	return nil
 }
 
