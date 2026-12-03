@@ -1495,30 +1495,37 @@ func (sc *StatzCollector) getRaftz(ctx context.Context, nc *nats.Conn) ([]*raftS
 	return res, nil
 }
 
+// mergeStreamDetails merges from's streams into to by name. Lookups are indexed:
+// the merged lists grow with every server reply, so linear scans go quadratic.
 func mergeStreamDetails(ctx context.Context, from, to *server.AccountDetail) {
 	defer trace.StartRegion(ctx, "mergeStreamDetails").End()
-Outer:
-	for _, stream := range from.Streams {
-		for i, toStream := range to.Streams {
-			if stream.Name == toStream.Name {
-				mergeStreamConsumers(ctx, &stream, &toStream)
-				to.Streams[i] = toStream
-				continue Outer
-			}
+	idx := make(map[string]int, len(to.Streams)+len(from.Streams))
+	for i := range to.Streams {
+		if _, ok := idx[to.Streams[i].Name]; !ok {
+			idx[to.Streams[i].Name] = i
 		}
+	}
+	for _, stream := range from.Streams {
+		if i, ok := idx[stream.Name]; ok {
+			mergeStreamConsumers(ctx, &stream, &to.Streams[i])
+			continue
+		}
+		idx[stream.Name] = len(to.Streams)
 		to.Streams = append(to.Streams, stream)
 	}
 }
 
 func mergeStreamConsumers(ctx context.Context, from, to *server.StreamDetail) {
 	defer trace.StartRegion(ctx, "mergeStreamConsumers").End()
-Outer:
+	seen := make(map[string]struct{}, len(to.Consumer)+len(from.Consumer))
+	for _, cons := range to.Consumer {
+		seen[cons.Name] = struct{}{}
+	}
 	for _, cons := range from.Consumer {
-		for _, toCons := range to.Consumer {
-			if cons.Name == toCons.Name {
-				continue Outer
-			}
+		if _, ok := seen[cons.Name]; ok {
+			continue
 		}
+		seen[cons.Name] = struct{}{}
 		to.Consumer = append(to.Consumer, cons)
 	}
 }
