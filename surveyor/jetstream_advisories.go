@@ -88,7 +88,7 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 
 		jsAdvisoryFailedConfigs: newGauge(
 			prometheus.BuildFQName("nats", "jetstream", "advisory_failed_configs"),
-			"Number of JetStream Advisory config files that currently fail to load",
+			"Number of JetStream Advisory config files and directories that currently fail to load",
 			constLabels,
 		),
 

@@ -471,12 +471,14 @@ func (s *Surveyor) startJetStreamAdvisories() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start JetStream advisories, dir %s does not exist", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start JetStream advisories, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("JetStream advisories dir %s is not a directory", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start JetStream advisories, %s is not a directory", dir)
 		return
 	}
 
@@ -502,12 +504,14 @@ func (s *Surveyor) startServiceObservations() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start service observations, dir %s does not exist", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start service observations, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("service observations dir %s is not a directory", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start service observations, %s is not a directory", dir)
 		return
 	}
 

@@ -67,7 +67,7 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 
 		observationFailedConfigs: newGauge(
 			prometheus.BuildFQName("nats", "latency", "observation_failed_configs"),
-			"Number of Service Latency config files that currently fail to load",
+			"Number of Service Latency config files and directories that currently fail to load",
 			constLabels,
 		),
 

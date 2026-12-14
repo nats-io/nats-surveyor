@@ -1698,6 +1698,56 @@ func TestSurveyor_FailedConfigsDropGonePaths(t *testing.T) {
 	}
 }
 
+// A mistyped config directory loads nothing, so it counts as a failed config.
+func TestSurveyor_FailedConfigsCountMissingDir(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	for name, dir := range map[string]string{"missing": filepath.Join(t.TempDir(), "missing"), "not a directory": file} {
+		opts := getTestOptions()
+		logger, logs := logtest.NewNullLogger()
+		opts.Logger = logger
+		opts.URLs = js.ClientURL()
+		opts.DisableHTTPServer = true
+		opts.JetStreamConfigDir = dir
+		opts.ObservationConfigDir = dir
+		s, err := NewSurveyor(opts)
+		if err != nil {
+			t.Fatalf("couldn't create surveyor: %v", err)
+		}
+		failed := func() [2]float64 {
+			return [2]float64{
+				ptu.ToFloat64(s.JetStreamAdvisoryManager().metrics.jsAdvisoryFailedConfigs),
+				ptu.ToFloat64(s.ServiceObservationManager().metrics.observationFailedConfigs),
+			}
+		}
+		// also after a restart
+		for range 2 {
+			logs.Reset()
+			if err := s.Start(); err != nil {
+				t.Fatalf("start error: %v", err)
+			}
+			if got := failed(); got != [2]float64{1, 1} {
+				t.Errorf("%s: failed advisory and observation configs = %v, want 1 each", name, got)
+			}
+			errorLogs := slices.DeleteFunc(logs.AllEntries(), func(e *logrus.Entry) bool {
+				return e.Level != logrus.ErrorLevel || !strings.Contains(e.Message, dir)
+			})
+			if len(errorLogs) != 2 {
+				t.Errorf("%s: %d errors naming the directory logged, want 2", name, len(errorLogs))
+			}
+			s.Stop()
+			if got := failed(); got != [2]float64{} {
+				t.Errorf("%s: failed configs after stop = %v, want 0 each", name, got)
+			}
+		}
+	}
+}
+
 // Each listener reports whether its connection is connected, so a listener
 // that runs but receives nothing can be alerted on.
 func TestSurveyor_ListenerConnectedMetrics(t *testing.T) {

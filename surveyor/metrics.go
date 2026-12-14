@@ -385,8 +385,8 @@ func labelValue(v string) string {
 // errManagerStopped is wrapped by the error of Set on a stopped manager.
 var errManagerStopped = errors.New("manager is stopped")
 
-// configErrors counts the config files in a watched directory that failed to
-// load, until they load or are removed.
+// configErrors counts the config files and directories that failed to load,
+// until they load or are removed.
 type configErrors struct {
 	mu    sync.Mutex
 	paths map[string]struct{}
