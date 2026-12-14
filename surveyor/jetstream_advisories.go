@@ -707,10 +707,12 @@ func (am *JSAdvisoryManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, adv := range am.listenerMap {
-		adv.Stop()
+		wg.Go(adv.Stop)
 	}
-	am.metrics.jsAdvisoriesGauge.Set(0)
+	wg.Wait()
 	am.listenerMap = nil
 }
 
@@ -778,6 +780,8 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingAdv, found = am.listenerMap[config.ID]
 	am.listenerMap[config.ID] = adv
 	am.Unlock()
 

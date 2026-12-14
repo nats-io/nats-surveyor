@@ -501,10 +501,12 @@ func (om *ServiceObsManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, obs := range om.listenerMap {
-		obs.Stop()
+		wg.Go(obs.Stop)
 	}
-	om.metrics.observationsGauge.Set(0)
+	wg.Wait()
 	om.listenerMap = nil
 }
 
@@ -572,6 +574,8 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingObs, found = om.listenerMap[config.ID]
 	om.listenerMap[config.ID] = obs
 	om.Unlock()
 
