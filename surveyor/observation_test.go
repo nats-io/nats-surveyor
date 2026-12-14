@@ -86,6 +86,83 @@ func TestGetTokenFromSubject(t *testing.T) {
 	}
 }
 
+func TestServiceObservation_ValidateTopic(t *testing.T) {
+	for topic, valid := range map[string]bool{
+		"svc.latency":                        true,
+		"svc.*.latency":                      true,
+		"svc.>":                              true,
+		"svc.>.latency":                      false,
+		"svc..latency":                       false,
+		strings.Repeat("a", maxSubjectLen):   true,
+		strings.Repeat("a", maxSubjectLen+1): false,
+	} {
+		config := &ServiceObsConfig{ID: "id", ServiceName: "svc", Topic: topic}
+		if err := config.Validate(); (err == nil) != valid {
+			t.Errorf("topic %.20q of %d bytes: Validate() = %v, want valid %v", topic, len(topic), err, valid)
+		}
+	}
+}
+
+func TestServiceObservation_ValidateServiceNamePosition(t *testing.T) {
+	for position, want := range map[int]string{
+		-1: "service_name_position must be greater than 0",
+		0:  "", // optional
+		1:  "service_name_position must point to a wildcard token",
+		3:  "",
+		4:  "service_name_position is greater than the number of tokens",
+	} {
+		config := &ServiceObsConfig{
+			ID:          "id",
+			ServiceName: "svc",
+			Topic:       "latency.*.*",
+			ExternalAccountConfig: &ServiceObservationExternalAccountConfig{
+				AccountTokenPosition: 2,
+				ServiceNamePosition:  position,
+			},
+		}
+		err := config.Validate()
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("position %d: Validate() = %v, want error %q", position, err, want)
+		}
+	}
+}
+
+// Listeners with the same credentials share a connection, so a topic that makes
+// the server or nats.go close it would stop all of them.
+func TestServiceObservation_BadTopicKeepsSharedConnection(t *testing.T) {
+	s := runUserPassServer(t, "user", "pass")
+	opt := getTestOptions()
+	opt.Credentials = ""
+	opt.URLs = s.ClientURL()
+	registry := prometheus.NewRegistry()
+	om := NewServiceObservationManager(newSurveyorConnPool(opt, registry), opt.Logger, NewServiceObservationMetrics(registry, nil))
+	om.Start()
+	defer om.Stop()
+
+	config := func(id, topic string) *ServiceObsConfig {
+		return &ServiceObsConfig{ID: id, ServiceName: "svc", Topic: topic, Username: "user", Password: "pass"}
+	}
+	// the longest topic allowed has to fit as well
+	for id, topic := range map[string]string{"good": "svc.latency", "longest": strings.Repeat("a", maxSubjectLen)} {
+		if err := om.Set(config(id, topic)); err != nil {
+			t.Fatalf("set %s: %v", id, err)
+		}
+	}
+	nc := om.listenerMap["good"].conn.Conn()
+
+	for name, topic := range map[string]string{
+		"invalid":  "svc.>.latency",
+		"too long": strings.Repeat("a", server.MAX_CONTROL_LINE_SIZE),
+	} {
+		if err := om.Set(config(name, topic)); err == nil {
+			t.Errorf("%s topic accepted", name)
+		}
+		if err := nc.FlushTimeout(defaultWaitFor); err != nil {
+			t.Errorf("shared connection after %s topic: %v, last error: %v", name, err, nc.LastError())
+		}
+	}
+}
+
 func TestServiceObservation_Load(t *testing.T) {
 	sc := st.NewSuperCluster(t)
 	defer sc.Shutdown()
