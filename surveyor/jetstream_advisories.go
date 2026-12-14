@@ -930,6 +930,12 @@ func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 func (w *jsAdvisoryFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	path := event.Name
 
+	// on macOS and BSD, fsnotify can report a deleted file as the creation of
+	// ".", or as the removal of a file without a name
+	if filepath.Clean(path) == "." {
+		return nil
+	}
+
 	switch {
 	case event.Has(fsnotify.Create):
 		return w.handleCreateEvent(path)

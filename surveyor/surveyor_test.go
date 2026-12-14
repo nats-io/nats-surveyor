@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/nats-io/nats-server/v2/server"
 	st "github.com/nats-io/nats-surveyor/test"
 	"github.com/nats-io/nats.go"
@@ -731,6 +732,47 @@ func TestListenerManager_SetDuringStop(t *testing.T) {
 		}
 		if got := ptu.ToFloat64(m.running); got != 0 {
 			t.Errorf("%s: %v listeners running after the stop, want 0", name, got)
+		}
+	}
+}
+
+// On macOS and BSD, fsnotify can report a deleted file as the creation of ".",
+// or as the removal of a file without a name. The first would load every JSON
+// file below the working directory, which has valid ones here, and the second
+// would stop every listener whose config has an absolute path.
+func TestSurveyor_WatchersIgnoreStrayEvents(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	am, om := s.JetStreamAdvisoryManager(), s.ServiceObservationManager()
+	path := filepath.Join(t.TempDir(), "a.json")
+	if err := am.Set(&JSAdvisoryConfig{ID: path, AccountName: "a", Username: "a", Password: "a"}); err != nil {
+		t.Fatalf("set advisory: %v", err)
+	}
+	if err := om.Set(&ServiceObsConfig{ID: path, ServiceName: "a", Topic: "a.topic", Username: "a", Password: "a"}); err != nil {
+		t.Fatalf("set observation: %v", err)
+	}
+	for _, event := range []fsnotify.Event{{Name: ".", Op: fsnotify.Create}, {Op: fsnotify.Remove}} {
+		for name, handle := range map[string]func(fsnotify.Event) error{"advisories": s.jsAdvisoryFSWatcher.handleWatcherEvent, "observations": s.serviceObsFSWatcher.handleWatcherEvent} {
+			if err := handle(event); err != nil {
+				t.Errorf("%s: event %v: %v", name, event, err)
+			}
+		}
+		advs, obs := am.ConfigMap(), om.ConfigMap()
+		if len(advs) != 1 || advs[path] == nil || len(obs) != 1 || obs[path] == nil {
+			t.Errorf("after event %v: %d advisories and %d observations, want only %s", event, len(advs), len(obs), path)
 		}
 	}
 }
