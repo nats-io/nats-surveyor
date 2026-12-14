@@ -531,6 +531,13 @@ func (om *ServiceObsManager) ConfigMap() map[string]*ServiceObsConfig {
 // Set creates or updates an observation
 // if an observation exists with the same ID, it is updated
 // otherwise, a new observation is created
+//
+// Set returns nil even if the observation is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the observation may share the
+// connection of another config that is still retrying.
 func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	err := config.Validate()
 	if err != nil {

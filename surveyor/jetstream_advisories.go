@@ -737,6 +737,13 @@ func (am *JSAdvisoryManager) ConfigMap() map[string]*JSAdvisoryConfig {
 // Set creates or updates an advisory
 // if an advisory exists with the same ID, it is updated
 // otherwise, a new advisory is created
+//
+// Set returns nil even if the advisory is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the advisory may share the
+// connection of another config that is still retrying.
 func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	err := config.Validate()
 	if err != nil {
