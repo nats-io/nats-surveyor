@@ -103,6 +103,30 @@ func TestServiceObservation_ValidateTopic(t *testing.T) {
 	}
 }
 
+func TestServiceObservation_ValidateServiceNamePosition(t *testing.T) {
+	for position, want := range map[int]string{
+		-1: "service_name_position must be greater than 0",
+		0:  "", // optional
+		1:  "service_name_position must point to a wildcard token",
+		3:  "",
+		4:  "service_name_position is greater than the number of tokens",
+	} {
+		config := &ServiceObsConfig{
+			ID:          "id",
+			ServiceName: "svc",
+			Topic:       "latency.*.*",
+			ExternalAccountConfig: &ServiceObservationExternalAccountConfig{
+				AccountTokenPosition: 2,
+				ServiceNamePosition:  position,
+			},
+		}
+		err := config.Validate()
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("position %d: Validate() = %v, want error %q", position, err, want)
+		}
+	}
+}
+
 // Listeners with the same credentials share a connection, so a topic that makes
 // the server or nats.go close it would stop all of them.
 func TestServiceObservation_BadTopicKeepsSharedConnection(t *testing.T) {

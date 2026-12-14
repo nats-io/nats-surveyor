@@ -216,6 +216,8 @@ func (o *ServiceObsConfig) Validate() error {
 		switch {
 		case o.ExternalAccountConfig.ServiceNamePosition < 0:
 			errs = append(errs, "external_account_config.service_name_position must be greater than 0")
+		case o.ExternalAccountConfig.ServiceNamePosition == 0:
+			// optional
 		case o.ExternalAccountConfig.ServiceNamePosition > len(topicTokens):
 			errs = append(errs, "external_account_config.service_name_position is greater than the number of tokens in the topic")
 		case topicTokens[o.ExternalAccountConfig.ServiceNamePosition-1] != "*":
