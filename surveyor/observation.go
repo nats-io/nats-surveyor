@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"github.com/fsnotify/fsnotify"
@@ -199,6 +200,8 @@ func (o *ServiceObsConfig) Validate() error {
 
 	if o.Topic == "" {
 		errs = append(errs, "topic is required")
+	} else if err := validateSubject("topic", o.Topic); err != nil {
+		errs = append(errs, err.Error())
 	}
 	if o.ExternalAccountConfig != nil {
 		topicTokens := strings.Split(o.Topic, ".")
@@ -213,6 +216,8 @@ func (o *ServiceObsConfig) Validate() error {
 		switch {
 		case o.ExternalAccountConfig.ServiceNamePosition < 0:
 			errs = append(errs, "external_account_config.service_name_position must be greater than 0")
+		case o.ExternalAccountConfig.ServiceNamePosition == 0:
+			// optional
 		case o.ExternalAccountConfig.ServiceNamePosition > len(topicTokens):
 			errs = append(errs, "external_account_config.service_name_position is greater than the number of tokens in the topic")
 		case topicTokens[o.ExternalAccountConfig.ServiceNamePosition-1] != "*":
@@ -393,6 +398,26 @@ func (o *serviceObsListener) observationHandler(m *nats.Msg) {
 		o.logger.Warnf("unsupported service observation received for id: %s, service name: %s, kind: %s", o.config.ID, serviceName, kind)
 		return
 	}
+}
+
+// maxSubjectLen is the longest subject that fits in the control line of a
+// server with the default max_control_line, next to the two spaces and the
+// subscription id nats.go sends after it. A server does not announce its limit,
+// so a lower one is not covered.
+const maxSubjectLen = server.MAX_CONTROL_LINE_SIZE - len("  9223372036854775807")
+
+// validateSubject returns an error if subscribing to subject would close the
+// connection: the server answers an invalid or too long subject with an -ERR on
+// which nats.go closes it for good. Listeners with the same credentials share a
+// connection, so that would stop all of them.
+func validateSubject(name, subject string) error {
+	if len(subject) > maxSubjectLen {
+		return fmt.Errorf("%s is longer than %d bytes", name, maxSubjectLen)
+	}
+	if !server.IsValidSubject(subject) {
+		return fmt.Errorf("%s is not a valid subject", name)
+	}
+	return nil
 }
 
 func getTokenFromSubject(subject string, token int) (string, error) {
