@@ -485,6 +485,7 @@ func (s *Surveyor) startJetStreamAdvisories() {
 	}
 
 	_ = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
+	s.jsAdvisoryFSWatcher.run()
 }
 
 func (s *Surveyor) startServiceObservations() {
@@ -515,6 +516,7 @@ func (s *Surveyor) startServiceObservations() {
 	}
 
 	_ = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
+	s.serviceObsFSWatcher.run()
 }
 
 func (s *Surveyor) ServiceObservationManager() *ServiceObsManager {

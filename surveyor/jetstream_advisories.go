@@ -686,6 +686,7 @@ type JSAdvisoryManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*jsAdvisoryListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *JSAdvisoryMetrics
 }
@@ -708,6 +709,7 @@ func (am *JSAdvisoryManager) Start() {
 	}
 
 	am.listenerMap = map[string]*jsAdvisoryListener{}
+	am.runs++
 }
 
 // IsRunning returns true if the advisory manager is running or false if it is stopped
@@ -774,10 +776,11 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	am.Lock()
 	if am.listenerMap == nil {
 		am.Unlock()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
 	existingAdv, found := am.listenerMap[config.ID]
+	runs := am.runs
 	am.Unlock()
 
 	if found && reflect.DeepEqual(config, existingAdv.config) {
@@ -799,10 +802,11 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	}
 
 	am.Lock()
-	if am.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if am.listenerMap == nil || am.runs != runs {
 		am.Unlock()
 		adv.Stop()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
 	// not the one from before Start, as another Set may have replaced it since
@@ -884,8 +888,23 @@ func (w *jsAdvisoryFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *jsAdvisoryFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -908,10 +927,6 @@ func (w *jsAdvisoryFSWatcher) start() error {
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *jsAdvisoryFSWatcher) stop() {
@@ -966,6 +981,10 @@ func (w *jsAdvisoryFSWatcher) load(path string) {
 	config, err := NewJetStreamAdvisoryConfigFromFile(path)
 	if err == nil {
 		err = w.am.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
 	}
 	w.configErrors.record(path, err)
 	if err != nil {

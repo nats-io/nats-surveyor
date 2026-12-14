@@ -480,6 +480,7 @@ type ServiceObsManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*serviceObsListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *ServiceObsMetrics
 }
@@ -502,6 +503,7 @@ func (om *ServiceObsManager) Start() {
 	}
 
 	om.listenerMap = map[string]*serviceObsListener{}
+	om.runs++
 }
 
 // IsRunning returns true if the observation manager is running or false if it is stopped
@@ -568,10 +570,11 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	om.Lock()
 	if om.listenerMap == nil {
 		om.Unlock()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
 	existingObs, found := om.listenerMap[config.ID]
+	runs := om.runs
 	om.Unlock()
 
 	if found && reflect.DeepEqual(config, existingObs.config) {
@@ -593,10 +596,11 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	}
 
 	om.Lock()
-	if om.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if om.listenerMap == nil || om.runs != runs {
 		om.Unlock()
 		obs.Stop()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
 	// not the one from before Start, as another Set may have replaced it since
@@ -678,8 +682,23 @@ func (w *serviceObsFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *serviceObsFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -702,10 +721,6 @@ func (w *serviceObsFSWatcher) start() error {
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *serviceObsFSWatcher) stop() {
@@ -760,6 +775,10 @@ func (w *serviceObsFSWatcher) load(path string) {
 	config, err := NewServiceObservationConfigFromFile(path)
 	if err == nil {
 		err = w.om.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
 	}
 	w.configErrors.record(path, err)
 	if err != nil {

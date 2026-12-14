@@ -2216,3 +2216,185 @@ func TestIsNetworkError(t *testing.T) {
 		}
 	}
 }
+
+// slowConnProvider holds every Get for the user "slow" until released.
+type slowConnProvider struct {
+	ConnProvider
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (p *slowConnProvider) Get(cfg *NatsContext) (Conn, error) {
+	if cfg.Username == "slow" {
+		p.waiting <- struct{}{}
+		<-p.release
+	}
+	return p.ConnProvider.Get(cfg)
+}
+
+// newSlowConnSurveyor returns a surveyor with both config directories in dir.
+func newSlowConnSurveyor(t *testing.T, url, dir string) (*Surveyor, *slowConnProvider, *logtest.Hook) {
+	t.Helper()
+	opts := getTestOptions()
+	logger, logs := logtest.NewNullLogger()
+	opts.Logger = logger
+	opts.URLs = url
+	opts.DisableHTTPServer = true
+	opts.JetStreamConfigDir = filepath.Join(dir, "js")
+	opts.ObservationConfigDir = filepath.Join(dir, "obs")
+	for _, dir := range []string{opts.JetStreamConfigDir, opts.ObservationConfigDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("create dir: %v", err)
+		}
+	}
+	provider := &slowConnProvider{
+		ConnProvider: newSurveyorConnPool(opts, prometheus.NewRegistry()),
+		waiting:      make(chan struct{}, 10),
+		release:      make(chan struct{}),
+	}
+	opts.Provider = provider
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	return s, provider, logs
+}
+
+// slowConfigs are configs whose listener takes long to connect, by directory.
+var slowConfigs = map[string]string{
+	"js":  `{"name":"a","username":"slow","password":"a"}`,
+	"obs": `{"name":"a","topic":"a.topic","username":"slow","password":"a"}`,
+}
+
+func (p *slowConnProvider) waitForGet(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.waiting:
+	case <-time.After(defaultWaitFor):
+		t.Fatal("no config loaded")
+	}
+}
+
+// Stop does not wait for a listener that is still connecting. That listener
+// then finds its manager stopped, which is not a config that failed to load.
+func TestSurveyor_StopDuringConfigLoad(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+	for kind, config := range slowConfigs {
+		t.Run(kind, func(t *testing.T) {
+			dir, clients := t.TempDir(), js.NumClients()
+			s, provider, logs := newSlowConnSurveyor(t, js.ClientURL(), dir)
+			if err := s.Start(); err != nil {
+				t.Fatalf("start error: %v", err)
+			}
+			// a directory moved in is walked, loading one file after another
+			sub := t.TempDir()
+			for _, file := range []string{"a.json", "b.json", "c.json"} {
+				if err := os.WriteFile(filepath.Join(sub, file), []byte(config), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			if err := os.Rename(sub, filepath.Join(dir, kind, "sub")); err != nil {
+				t.Fatalf("move dir: %v", err)
+			}
+			provider.waitForGet(t)
+
+			stopped := make(chan struct{})
+			go func() {
+				s.Stop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-time.After(defaultWaitFor):
+				t.Error("Stop waits for the listener to connect")
+			}
+			close(provider.release)
+			eventually(t, func() (string, error) {
+				if n := js.NumClients(); n > clients {
+					return "waiting for the listener to stop", fmt.Errorf("%d connections, want %d", n, clients)
+				}
+				return "", nil
+			}, defaultWaitFor, 10*time.Millisecond)
+			time.Sleep(100 * time.Millisecond) // for the rest of the walk
+
+			for _, e := range logs.AllEntries() {
+				if e.Level <= logrus.ErrorLevel {
+					t.Errorf("error logged while stopping: %s", e.Message)
+				}
+			}
+			if n := ptu.ToFloat64(s.JetStreamAdvisoryManager().metrics.jsAdvisoryFailedConfigs) + ptu.ToFloat64(s.ServiceObservationManager().metrics.observationFailedConfigs); n != 0 {
+				t.Errorf("failed configs = %v, want 0", n)
+			}
+		})
+	}
+}
+
+// A file can change while Start connects its listener. The change is handled
+// after that, or the listener of a removed file would be kept.
+func TestSurveyor_ConfigRemovedDuringStart(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+	for kind, config := range slowConfigs {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			s, provider, _ := newSlowConnSurveyor(t, js.ClientURL(), dir)
+			path := filepath.Join(dir, kind, "a.json")
+			if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			started := make(chan error, 1)
+			go func() { started <- s.Start() }()
+			provider.waitForGet(t)
+			if err := os.Remove(path); err != nil {
+				t.Fatalf("remove config: %v", err)
+			}
+			time.Sleep(200 * time.Millisecond) // for the event
+			close(provider.release)
+			if err := <-started; err != nil {
+				t.Fatalf("start error: %v", err)
+			}
+			defer s.Stop()
+			eventually(t, func() (string, error) {
+				if n := len(s.JetStreamAdvisoryManager().ConfigMap()) + len(s.ServiceObservationManager().ConfigMap()); n != 0 {
+					return "waiting for the listener of the removed file to stop", fmt.Errorf("%d listeners", n)
+				}
+				return "", nil
+			}, defaultWaitFor, 10*time.Millisecond)
+		})
+	}
+}
+
+// A listener that started to connect before its manager was stopped and started
+// again belongs to the previous run. Its config may be gone by now.
+func TestListenerManager_SetAcrossRestart(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+	for _, kind := range []string{"advisories", "observations"} {
+		s, provider, _ := newSlowConnSurveyor(t, js.ClientURL(), t.TempDir())
+		am, om := s.JetStreamAdvisoryManager(), s.ServiceObservationManager()
+		start, stop, set := am.Start, am.Stop, func() error {
+			return am.Set(&JSAdvisoryConfig{ID: "a", AccountName: "a", Username: "slow", Password: "a"})
+		}
+		if kind == "observations" {
+			start, stop, set = om.Start, om.Stop, func() error {
+				return om.Set(&ServiceObsConfig{ID: "a", ServiceName: "a", Topic: "a.topic", Username: "slow", Password: "a"})
+			}
+		}
+
+		start()
+		setErr := make(chan error, 1)
+		go func() { setErr <- set() }()
+		provider.waitForGet(t)
+		stop()
+		start()
+		close(provider.release)
+		if err := <-setErr; !errors.Is(err, errManagerStopped) {
+			t.Errorf("%s: Set = %v, want %v", kind, err, errManagerStopped)
+		}
+		if n := len(am.ConfigMap()) + len(om.ConfigMap()); n != 0 {
+			t.Errorf("%s: %d listeners running, want 0", kind, n)
+		}
+		stop()
+	}
+}

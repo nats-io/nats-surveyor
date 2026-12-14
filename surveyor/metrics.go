@@ -2,6 +2,7 @@ package surveyor
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -380,6 +381,9 @@ func labelValue(v string) string {
 	}
 	return strconv.Quote(v)
 }
+
+// errManagerStopped is wrapped by the error of Set on a stopped manager.
+var errManagerStopped = errors.New("manager is stopped")
 
 // configErrors counts the config files in a watched directory that failed to
 // load, until they load or are removed.
