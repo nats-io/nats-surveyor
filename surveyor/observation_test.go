@@ -86,18 +86,55 @@ func TestGetTokenFromSubject(t *testing.T) {
 	}
 }
 
-// The server rejects a SUB on an invalid subject and nats.go then closes the connection, taking down every listener sharing it.
 func TestServiceObservation_ValidateTopic(t *testing.T) {
 	for topic, valid := range map[string]bool{
-		"svc.latency":   true,
-		"svc.*.latency": true,
-		"svc.>":         true,
-		"svc.>.latency": false,
-		"svc..latency":  false,
+		"svc.latency":                        true,
+		"svc.*.latency":                      true,
+		"svc.>":                              true,
+		"svc.>.latency":                      false,
+		"svc..latency":                       false,
+		strings.Repeat("a", maxSubjectLen):   true,
+		strings.Repeat("a", maxSubjectLen+1): false,
 	} {
 		config := &ServiceObsConfig{ID: "id", ServiceName: "svc", Topic: topic}
 		if err := config.Validate(); (err == nil) != valid {
-			t.Errorf("topic %q: Validate() = %v, want valid %v", topic, err, valid)
+			t.Errorf("topic %.20q of %d bytes: Validate() = %v, want valid %v", topic, len(topic), err, valid)
+		}
+	}
+}
+
+// Listeners with the same credentials share a connection, so a topic that makes
+// the server or nats.go close it would stop all of them.
+func TestServiceObservation_BadTopicKeepsSharedConnection(t *testing.T) {
+	s := runUserPassServer(t, "user", "pass")
+	opt := getTestOptions()
+	opt.Credentials = ""
+	opt.URLs = s.ClientURL()
+	registry := prometheus.NewRegistry()
+	om := NewServiceObservationManager(newSurveyorConnPool(opt, registry), opt.Logger, NewServiceObservationMetrics(registry, nil))
+	om.Start()
+	defer om.Stop()
+
+	config := func(id, topic string) *ServiceObsConfig {
+		return &ServiceObsConfig{ID: id, ServiceName: "svc", Topic: topic, Username: "user", Password: "pass"}
+	}
+	// the longest topic allowed has to fit as well
+	for id, topic := range map[string]string{"good": "svc.latency", "longest": strings.Repeat("a", maxSubjectLen)} {
+		if err := om.Set(config(id, topic)); err != nil {
+			t.Fatalf("set %s: %v", id, err)
+		}
+	}
+	nc := om.listenerMap["good"].conn.Conn()
+
+	for name, topic := range map[string]string{
+		"invalid":  "svc.>.latency",
+		"too long": strings.Repeat("a", server.MAX_CONTROL_LINE_SIZE),
+	} {
+		if err := om.Set(config(name, topic)); err == nil {
+			t.Errorf("%s topic accepted", name)
+		}
+		if err := nc.FlushTimeout(defaultWaitFor); err != nil {
+			t.Errorf("shared connection after %s topic: %v, last error: %v", name, err, nc.LastError())
 		}
 	}
 }

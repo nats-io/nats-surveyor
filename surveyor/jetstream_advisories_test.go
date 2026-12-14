@@ -83,11 +83,14 @@ func TestJetStream_ValidateSubjects(t *testing.T) {
 		t.Fatalf("valid subjects rejected: %v", err)
 	}
 
+	long := strings.Repeat("a", maxSubjectLen)
 	for _, tc := range []struct {
 		metrics, advisory, want, notWant string
 	}{
 		{"metric.*.>.x", "advisory.*.>", "metrics_subject is not a valid subject", "advisory_subject is not a valid subject"},
 		{"metric.*.>", "advisory.*.>.x", "advisory_subject is not a valid subject", "metrics_subject is not a valid subject"},
+		{"metric.*." + long, "advisory.*.>", "metrics_subject is longer than", "advisory_subject is longer than"},
+		{"metric.*.>", "advisory.*." + long, "advisory_subject is longer than", "metrics_subject is longer than"},
 	} {
 		config.ExternalAccountConfig.MetricsSubject = tc.metrics
 		config.ExternalAccountConfig.AdvisorySubject = tc.advisory

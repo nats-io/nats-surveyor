@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"github.com/nats-io/jsm.go"
@@ -346,8 +345,8 @@ func (o *JSAdvisoryConfig) Validate() error {
 	if o.ExternalAccountConfig != nil {
 		if o.ExternalAccountConfig.MetricsSubject == "" {
 			errs = append(errs, fmt.Errorf("external_account_config.metrics_subject is required when importing metrics from external accounts"))
-		} else if !server.IsValidSubject(o.ExternalAccountConfig.MetricsSubject) {
-			errs = append(errs, fmt.Errorf("external_account_config.metrics_subject is not a valid subject"))
+		} else if err := validateSubject("external_account_config.metrics_subject", o.ExternalAccountConfig.MetricsSubject); err != nil {
+			errs = append(errs, err)
 		}
 		metricsTokens := strings.Split(o.ExternalAccountConfig.MetricsSubject, ".")
 		switch {
@@ -361,8 +360,8 @@ func (o *JSAdvisoryConfig) Validate() error {
 
 		if o.ExternalAccountConfig.AdvisorySubject == "" {
 			errs = append(errs, fmt.Errorf("external_account_config.advisory_subject is required when importing advisories from external accounts"))
-		} else if !server.IsValidSubject(o.ExternalAccountConfig.AdvisorySubject) {
-			errs = append(errs, fmt.Errorf("external_account_config.advisory_subject is not a valid subject"))
+		} else if err := validateSubject("external_account_config.advisory_subject", o.ExternalAccountConfig.AdvisorySubject); err != nil {
+			errs = append(errs, err)
 		}
 		advisoryTokens := strings.Split(o.ExternalAccountConfig.AdvisorySubject, ".")
 		switch {
