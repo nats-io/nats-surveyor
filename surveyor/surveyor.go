@@ -486,7 +486,8 @@ func (s *Surveyor) startJetStreamAdvisories() {
 		s.logger.Warnf("could not start JetStream advisories filesystem watcher: %s", err)
 	}
 
-	_ = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
 	s.jsAdvisoryFSWatcher.run()
 }
 
@@ -519,7 +520,8 @@ func (s *Surveyor) startServiceObservations() {
 		s.logger.Warnf("could not start service observations filesystem watcher: %s", err)
 	}
 
-	_ = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.serviceObsFSWatcher.startObservationsInDir())
 	s.serviceObsFSWatcher.run()
 }
 

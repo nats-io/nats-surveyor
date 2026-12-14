@@ -1748,6 +1748,61 @@ func TestSurveyor_FailedConfigsCountMissingDir(t *testing.T) {
 	}
 }
 
+// A config directory can be a symlink. Its listeners keep the path of the link,
+// whether the file was there at start or is added later.
+func TestSurveyor_SymlinkedConfigDir(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	dir, link := t.TempDir(), filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	// valid for both kinds of listener
+	config := []byte(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`)
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), config, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	opts.JetStreamConfigDir = link
+	opts.ObservationConfigDir = link
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	waitFor := func(files ...string) {
+		t.Helper()
+		eventually(t, func() (string, error) {
+			advs, obs := s.JetStreamAdvisoryManager().ConfigMap(), s.ServiceObservationManager().ConfigMap()
+			if len(advs) != len(files) || len(obs) != len(files) {
+				return "waiting for " + strings.Join(files, ", "), fmt.Errorf("%d advisories and %d observations", len(advs), len(obs))
+			}
+			for _, file := range files {
+				if path := filepath.Join(link, file); advs[path] == nil || obs[path] == nil {
+					return "looking for " + path, errors.New("not loaded")
+				}
+			}
+			return "", nil
+		}, defaultWaitFor, 10*time.Millisecond)
+	}
+	waitFor("a.json")
+	if err := os.WriteFile(filepath.Join(dir, "b.json"), config, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	waitFor("a.json", "b.json")
+	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
+		t.Fatalf("remove config: %v", err)
+	}
+	waitFor("b.json")
+}
+
 // Each listener reports whether its connection is connected, so a listener
 // that runs but receives nothing can be alerted on.
 func TestSurveyor_ListenerConnectedMetrics(t *testing.T) {
