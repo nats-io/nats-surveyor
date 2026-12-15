@@ -36,7 +36,9 @@ import (
 )
 
 type ServiceObsMetrics struct {
-	observationsGauge *Gauge
+	observationsGauge            *Gauge
+	observationListenerConnected *GaugeVec // collected by ServiceObsManager
+	observationFailedConfigs     *Gauge
 
 	observationsReceived        *CounterVec
 	serviceRequestStatus        *CounterVec
@@ -53,6 +55,19 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 		observationsGauge: newGauge(
 			prometheus.BuildFQName("nats", "latency", "observations_count"),
 			"Number of Service Latency listeners that are running",
+			constLabels,
+		),
+
+		observationListenerConnected: newGaugeVec(
+			prometheus.BuildFQName("nats", "latency", "observation_listener_connected"),
+			"Whether the connection of a Service Latency listener is connected (1) or not (0)",
+			constLabels,
+			[]string{"listener_id", "service"},
+		),
+
+		observationFailedConfigs: newGauge(
+			prometheus.BuildFQName("nats", "latency", "observation_failed_configs"),
+			"Number of Service Latency config files and directories that currently fail to load",
 			constLabels,
 		),
 
@@ -122,6 +137,7 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 	registry.MustRegister(metrics.responderRTT)
 	registry.MustRegister(metrics.systemRTT)
 	registry.MustRegister(metrics.observationsGauge)
+	registry.MustRegister(metrics.observationFailedConfigs)
 
 	return metrics
 }
@@ -130,6 +146,8 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 func (s *ServiceObsMetrics) MetricInfos() []MetricInfo {
 	return []MetricInfo{
 		s.observationsGauge,
+		s.observationListenerConnected,
+		s.observationFailedConfigs,
 		s.observationsReceived,
 		s.serviceRequestStatus,
 		s.invalidObservationsReceived,
@@ -462,6 +480,7 @@ type ServiceObsManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*serviceObsListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *ServiceObsMetrics
 }
@@ -484,6 +503,7 @@ func (om *ServiceObsManager) Start() {
 	}
 
 	om.listenerMap = map[string]*serviceObsListener{}
+	om.runs++
 }
 
 // IsRunning returns true if the observation manager is running or false if it is stopped
@@ -550,10 +570,11 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	om.Lock()
 	if om.listenerMap == nil {
 		om.Unlock()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
 	existingObs, found := om.listenerMap[config.ID]
+	runs := om.runs
 	om.Unlock()
 
 	if found && reflect.DeepEqual(config, existingObs.config) {
@@ -575,10 +596,11 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	}
 
 	om.Lock()
-	if om.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if om.listenerMap == nil || om.runs != runs {
 		om.Unlock()
 		obs.Stop()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
 	// not the one from before Start, as another Set may have replaced it since
@@ -613,24 +635,45 @@ func (om *ServiceObsManager) Delete(id string) error {
 	return nil
 }
 
+// Describe implements prometheus.Collector.
+func (om *ServiceObsManager) Describe(ch chan<- *prometheus.Desc) {
+	ch <- om.metrics.observationListenerConnected.Desc()
+}
+
+// Collect implements prometheus.Collector, reporting whether each observation's
+// connection is connected.
+func (om *ServiceObsManager) Collect(ch chan<- prometheus.Metric) {
+	om.Lock()
+	listeners := make([]listenerConn, 0, len(om.listenerMap))
+	// listeners in the map are running, so their conn is set
+	for id, obs := range om.listenerMap {
+		listeners = append(listeners, listenerConn{obs.conn, id, obs.config.ServiceName})
+	}
+	om.Unlock()
+	collectConnected(ch, om.metrics.observationListenerConnected, listeners)
+}
+
 type serviceObsFSWatcher struct {
 	sync.Mutex
-	logger  *logrus.Logger
-	om      *ServiceObsManager
-	stopCh  chan struct{}
-	watcher *fsnotify.Watcher
+	logger       *logrus.Logger
+	om           *ServiceObsManager
+	stopCh       chan struct{}
+	watcher      *fsnotify.Watcher
+	configErrors *configErrors
 }
 
 func newServiceObservationFSWatcher(logger *logrus.Logger, om *ServiceObsManager) *serviceObsFSWatcher {
 	return &serviceObsFSWatcher{
-		logger: logger,
-		om:     om,
+		logger:       logger,
+		om:           om,
+		configErrors: newConfigErrors(om.metrics.observationFailedConfigs),
 	}
 }
 
 func (w *serviceObsFSWatcher) start() error {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 	if w.watcher != nil {
 		return nil
 	}
@@ -639,8 +682,23 @@ func (w *serviceObsFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *serviceObsFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -663,15 +721,12 @@ func (w *serviceObsFSWatcher) start() error {
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *serviceObsFSWatcher) stop() {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 
 	if w.watcher == nil {
 		return
@@ -686,7 +741,8 @@ func (w *serviceObsFSWatcher) stop() {
 func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			w.logger.Warnf("could not read observation path: %s, error: %v", path, err)
+			w.configErrors.record(path, err)
+			w.logger.Errorf("could not read observation path: %s, error: %v", path, err)
 			return nil
 		}
 
@@ -708,16 +764,25 @@ func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 			return nil
 		}
 
-		obs, err := NewServiceObservationConfigFromFile(path)
-		if err != nil {
-			w.logger.Warnf("could not create observation from path: %s, error: %v", path, err)
-			return nil
-		}
-
-		if err := w.om.Set(obs); err != nil {
-			w.logger.Warn(err)
-		}
+		w.load(path)
 		return nil
+	}
+}
+
+// load starts or updates the observation configured in path, logging and
+// counting a failure.
+func (w *serviceObsFSWatcher) load(path string) {
+	config, err := NewServiceObservationConfigFromFile(path)
+	if err == nil {
+		err = w.om.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
+	}
+	w.configErrors.record(path, err)
+	if err != nil {
+		w.logger.Errorf("could not create observation from path: %s, error: %v", path, err)
 	}
 }
 
@@ -728,6 +793,11 @@ func (w *serviceObsFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	// ".", or as the removal of a file without a name
 	if filepath.Clean(path) == "." {
 		return nil
+	}
+
+	// a renamed file or directory no longer fails to load under its old path
+	if event.Has(fsnotify.Rename) {
+		w.configErrors.forget(path)
 	}
 
 	switch {
@@ -772,15 +842,12 @@ func (w *serviceObsFSWatcher) handleWriteEvent(path string) error {
 		return nil
 	}
 
-	config, err := NewServiceObservationConfigFromFile(path)
-	if err != nil {
-		return fmt.Errorf("could not create observation from path: %s, error: %v", path, err)
-	}
-
-	return w.om.Set(config)
+	w.load(path)
+	return nil
 }
 
 func (w *serviceObsFSWatcher) handleRemoveEvent(path string) error {
+	w.configErrors.forget(path)
 	var removeIDs []string
 	configMap := w.om.ConfigMap()
 	dir := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)

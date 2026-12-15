@@ -133,9 +133,10 @@ Routes have the additional label `server_route_name` and gateways have the addit
 The info metrics has a nats_server_version label with the current version.
 
 Additionally, there is a `nats_up` metric that will normally return 1, but will return 0
-and no additional NATS metrics when there is no connectivity to the NATS system.  This
-allows users to differentiate between a problem with the exporter itself connectivity with
-the NATS system.
+and no server metrics when there is no connectivity to the NATS system.  This allows users
+to differentiate between a problem with the exporter itself and connectivity with the NATS
+system.  The metrics of [service observations](#service-observations) and
+[JetStream advisories](#jetstream) remain.
 
 ## JSZ Metrics
 
@@ -376,6 +377,64 @@ Example file format:
 ```
 
 Files are watched and updated using [fsnotify](https://github.com/fsnotify/fsnotify)
+
+## Listener Health
+
+Every service observation and JetStream config file starts a listener. A listener that is not
+working looks like one with nothing to report, so these metrics show whether it can work:
+
+| Metric | Labels | Value |
+| --- | --- | --- |
+| `nats_jetstream_advisory_listener_connected` | `listener_id`, `account` | 1 if the listener's connection is up, 0 if not |
+| `nats_latency_observation_listener_connected` | `listener_id`, `service` | 1 if the listener's connection is up, 0 if not |
+| `nats_jetstream_advisory_failed_configs` | | Number of config files and directories that fail to load |
+| `nats_latency_observation_failed_configs` | | Number of config files and directories that fail to load |
+
+`listener_id` is the path of the config file. Listeners with the same credentials share a connection.
+
+A listener reads 0 when:
+
+- It cannot reach NATS, or NATS rejects its credentials. Surveyor keeps trying, so the listener
+  recovers once the server is back or accepts the credentials. The log has `could not connect`, with
+  the credentials used, for the first error of each outage and for the first time a server turns the
+  connection down. This also happens to a working listener whose config file is changed to
+  credentials that NATS rejects.
+- Its connection was closed for good, which logs `connection closing`. Restart surveyor.
+
+A 1 does not mean that messages arrive. A user without permission to subscribe is still connected,
+and the log then has a `Permissions Violation` error. A connection that the network drops silently
+reads 1 for some minutes, until a ping times out.
+
+A config file that never loaded has no listener, so it is only in the `failed_configs` metrics. If a
+change to a file fails to load, its listener keeps running with the previous config. The log names
+the file and the reason at error level. Surveyor loads a file again when the file itself changes. It
+does not notice other fixes, such as a missing credentials file that appears, changed permissions, a
+config directory that was missing or is created again, or an updated Kubernetes ConfigMap. Restart
+surveyor after those.
+
+Example Prometheus alerts:
+
+```yaml
+groups:
+  - name: nats-surveyor-listeners
+    rules:
+      - alert: NatsSurveyorListenerDisconnected
+        # nats_up leaves out an outage of the whole NATS system, which needs an alert of its own
+        expr: |
+          (nats_jetstream_advisory_listener_connected == 0 or nats_latency_observation_listener_connected == 0)
+          and on (job, instance) nats_up == 1
+        # longer than a normal reconnect, which also reads 0
+        for: 5m
+        annotations:
+          summary: "Surveyor listener {{ $labels.listener_id }} is not connected"
+      - alert: NatsSurveyorConfigFailed
+        expr: nats_jetstream_advisory_failed_configs + nats_latency_observation_failed_configs > 0
+        for: 1m
+        annotations:
+          summary: "{{ $value }} listener configs fail to load in surveyor {{ $labels.instance }}"
+```
+
+A listener that is connecting can add up to half a second to a scrape.
 
 ## Development
 
