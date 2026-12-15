@@ -3,7 +3,9 @@ package surveyor
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/nats-io/jsm.go"
 	st "github.com/nats-io/nats-surveyor/test"
@@ -26,6 +29,8 @@ func TestJetStream_Load(t *testing.T) {
 
 	opt := GetDefaultOptions()
 	opt.URLs = js.ClientURL()
+	var logs *logtest.Hook
+	opt.Logger, logs = logtest.NewNullLogger()
 	registry := prometheus.NewRegistry()
 	metrics := NewJetStreamAdvisoryMetrics(registry, nil)
 	cp := newSurveyorConnPool(opt, registry)
@@ -62,10 +67,21 @@ func TestJetStream_Load(t *testing.T) {
 	if err != nil {
 		t.Fatalf("observation listener error: %s", err)
 	}
+	// rejected credentials leave the connection retrying in the background
 	err = adv.Start()
-	if err.Error() != "nats connection failed for id: testdata/badjs/badauth.json, account name: testing, error: nats: Authorization Violation" {
-		t.Fatalf("observation load error does not match expected error: %s", err)
+	if err != nil {
+		t.Fatalf("advisory start error: %s", err)
 	}
+	if adv.conn.IsConnected() {
+		t.Fatal("advisory connected with rejected credentials")
+	}
+	eventually(t, func() (string, error) {
+		if countLogs(logs, "Authorization Violation") == 0 {
+			return "waiting for the rejection to be logged", errors.New("not logged")
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+	adv.Stop()
 }
 
 func TestJetStream_ValidateSubjects(t *testing.T) {
@@ -1040,5 +1056,103 @@ nats_jetstream_snapshot_size_bytes{account="global",stream="SURVEYOR"} 8192
 	complete("")
 	if n := ptu.CollectAndCount(metrics.jsSnapthotDuration); n != 1 {
 		t.Fatalf("expected a snapshot duration for a completed snapshot, got %d series", n)
+	}
+}
+
+func countLogs(logs *logtest.Hook, substr string) int {
+	var n int
+	for _, entry := range logs.AllEntries() {
+		if strings.Contains(entry.Message, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestJSAdvisoryListener_StartsWhileServerUnreachable(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	port := ns.Addr().(*net.TCPAddr).Port
+	ns.Shutdown()
+
+	logger, logs := logtest.NewNullLogger()
+	opts := getTestOptions()
+	opts.URLs = fmt.Sprintf("nats://127.0.0.1:%d", port)
+	opts.Logger = logger
+	opts.NATSOpts = []nats.Option{nats.ReconnectWait(20 * time.Millisecond)}
+	metrics := NewJetStreamAdvisoryMetrics(prometheus.NewRegistry(), nil)
+	am := NewJetStreamAdvisoryManager(newSurveyorConnPool(opts, prometheus.NewRegistry()), logger, metrics)
+	am.Start()
+	defer am.Stop()
+
+	if err := am.Set(&JSAdvisoryConfig{ID: "id", AccountName: "acc", Credentials: "../test/myuser.creds"}); err != nil {
+		t.Fatalf("Set while the server is unreachable: %v", err)
+	}
+	if countLogs(logs, "not connected yet") != 1 {
+		t.Fatal("no warning that the advisory started without a connection")
+	}
+	// every failed dial is reported by nats.go, but only the first is logged
+	time.Sleep(500 * time.Millisecond)
+	if n := countLogs(logs, "could not connect with credentials ../test/myuser.creds: "); n != 1 {
+		t.Fatalf("logged %d connect failures, want 1", n)
+	}
+
+	ns = st.NewSingleServerOnPort(t, port)
+	defer ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if countLogs(logs, "connected to NATS Deployment") == 0 {
+			return "waiting for the background connect", errors.New("not connected")
+		}
+		return "", nil
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// the first failure of the next outage is logged again
+	ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if n := countLogs(logs, "could not connect"); n != 2 {
+			return "waiting for the next outage to be logged", fmt.Errorf("logged %d connect failures, want 2", n)
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// and again after a reconnect
+	ns = st.NewSingleServerOnPort(t, port)
+	defer ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if countLogs(logs, "reconnected to") == 0 {
+			return "waiting for the reconnect", errors.New("not reconnected")
+		}
+		return "", nil
+	}, 10*time.Second, 50*time.Millisecond)
+	ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if n := countLogs(logs, "could not connect"); n != 3 {
+			return "waiting for the outage after a reconnect to be logged", fmt.Errorf("logged %d connect failures, want 3", n)
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// Options in the listener config come after RetryOnFailedConnect, so they can
+// turn it off.
+func TestJSAdvisoryListener_ConfigTurnsOffRetryOnFailedConnect(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	port := ns.Addr().(*net.TCPAddr).Port
+	ns.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = fmt.Sprintf("nats://127.0.0.1:%d", port)
+	metrics := NewJetStreamAdvisoryMetrics(prometheus.NewRegistry(), nil)
+	am := NewJetStreamAdvisoryManager(newSurveyorConnPool(opts, prometheus.NewRegistry()), opts.Logger, metrics)
+	am.Start()
+	defer am.Stop()
+
+	config := &JSAdvisoryConfig{
+		ID:          "id",
+		AccountName: "acc",
+		Credentials: "../test/myuser.creds",
+		NatsOpts:    []nats.Option{nats.RetryOnFailedConnect(false)},
+	}
+	if err := am.Set(config); err == nil {
+		t.Fatal("Set succeeded while the server is unreachable and the config turns off RetryOnFailedConnect")
 	}
 }
