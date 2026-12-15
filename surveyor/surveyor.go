@@ -157,6 +157,7 @@ func NewSurveyor(opts *Options) (*Surveyor, error) {
 	jsAdvisoryMetrics := NewJetStreamAdvisoryMetrics(promRegistry, opts.ConstLabels)
 	jsAdvisoryManager := NewJetStreamAdvisoryManager(opts.Provider, opts.Logger, jsAdvisoryMetrics)
 	jsFsWatcher := newJetStreamAdvisoryFSWatcher(opts.Logger, jsAdvisoryManager)
+	promRegistry.MustRegister(serviceObsManager, jsAdvisoryManager)
 
 	return &Surveyor{
 		connProvider:        opts.Provider,
@@ -470,12 +471,14 @@ func (s *Surveyor) startJetStreamAdvisories() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start JetStream advisories, dir %s does not exist", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start JetStream advisories, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("JetStream advisories dir %s is not a directory", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start JetStream advisories, %s is not a directory", dir)
 		return
 	}
 
@@ -483,7 +486,9 @@ func (s *Surveyor) startJetStreamAdvisories() {
 		s.logger.Warnf("could not start JetStream advisories filesystem watcher: %s", err)
 	}
 
-	_ = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
+	s.jsAdvisoryFSWatcher.run()
 }
 
 func (s *Surveyor) startServiceObservations() {
@@ -500,12 +505,14 @@ func (s *Surveyor) startServiceObservations() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start service observations, dir %s does not exist", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start service observations, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("service observations dir %s is not a directory", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start service observations, %s is not a directory", dir)
 		return
 	}
 
@@ -513,7 +520,9 @@ func (s *Surveyor) startServiceObservations() {
 		s.logger.Warnf("could not start service observations filesystem watcher: %s", err)
 	}
 
-	_ = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.serviceObsFSWatcher.startObservationsInDir())
+	s.serviceObsFSWatcher.run()
 }
 
 func (s *Surveyor) ServiceObservationManager() *ServiceObsManager {
