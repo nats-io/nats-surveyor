@@ -45,7 +45,9 @@ var (
 )
 
 type JSAdvisoryMetrics struct {
-	jsAdvisoriesGauge *Gauge
+	jsAdvisoriesGauge           *Gauge
+	jsAdvisoryListenerConnected *GaugeVec // collected by JSAdvisoryManager
+	jsAdvisoryFailedConfigs     *Gauge
 
 	jsAPIAuditCtr           *CounterVec
 	jsDeliveryExceededCtr   *CounterVec
@@ -74,6 +76,19 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 		jsAdvisoriesGauge: newGauge(
 			prometheus.BuildFQName("nats", "jetstream", "advisory_count"),
 			"Number of JetStream Advisory listeners that are running",
+			constLabels,
+		),
+
+		jsAdvisoryListenerConnected: newGaugeVec(
+			prometheus.BuildFQName("nats", "jetstream", "advisory_listener_connected"),
+			"Whether the connection of a JetStream Advisory listener is connected (1) or not (0)",
+			constLabels,
+			[]string{"listener_id", "account"},
+		),
+
+		jsAdvisoryFailedConfigs: newGauge(
+			prometheus.BuildFQName("nats", "jetstream", "advisory_failed_configs"),
+			"Number of JetStream Advisory config files and directories that currently fail to load",
 			constLabels,
 		),
 
@@ -231,6 +246,7 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 	registry.MustRegister(metrics.jsAckMetricDelay)
 	registry.MustRegister(metrics.jsAckMetricDeliveries)
 	registry.MustRegister(metrics.jsAdvisoriesGauge)
+	registry.MustRegister(metrics.jsAdvisoryFailedConfigs)
 	registry.MustRegister(metrics.jsUnknownAdvisoryCtr)
 	registry.MustRegister(metrics.jsTotalAdvisoryCtr)
 	registry.MustRegister(metrics.jsAdvisoryParseErrorCtr)
@@ -254,6 +270,8 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 func (m *JSAdvisoryMetrics) MetricInfos() []MetricInfo {
 	return []MetricInfo{
 		m.jsAdvisoriesGauge,
+		m.jsAdvisoryListenerConnected,
+		m.jsAdvisoryFailedConfigs,
 		m.jsAPIAuditCtr,
 		m.jsDeliveryExceededCtr,
 		m.jsDeliveryTerminatedCtr,
@@ -668,6 +686,7 @@ type JSAdvisoryManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*jsAdvisoryListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *JSAdvisoryMetrics
 }
@@ -690,6 +709,7 @@ func (am *JSAdvisoryManager) Start() {
 	}
 
 	am.listenerMap = map[string]*jsAdvisoryListener{}
+	am.runs++
 }
 
 // IsRunning returns true if the advisory manager is running or false if it is stopped
@@ -756,10 +776,11 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	am.Lock()
 	if am.listenerMap == nil {
 		am.Unlock()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
 	existingAdv, found := am.listenerMap[config.ID]
+	runs := am.runs
 	am.Unlock()
 
 	if found && reflect.DeepEqual(config, existingAdv.config) {
@@ -781,10 +802,11 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	}
 
 	am.Lock()
-	if am.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if am.listenerMap == nil || am.runs != runs {
 		am.Unlock()
 		adv.Stop()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
 	// not the one from before Start, as another Set may have replaced it since
@@ -819,24 +841,45 @@ func (am *JSAdvisoryManager) Delete(id string) error {
 	return nil
 }
 
+// Describe implements prometheus.Collector.
+func (am *JSAdvisoryManager) Describe(ch chan<- *prometheus.Desc) {
+	ch <- am.metrics.jsAdvisoryListenerConnected.Desc()
+}
+
+// Collect implements prometheus.Collector, reporting whether each advisory's
+// connection is connected.
+func (am *JSAdvisoryManager) Collect(ch chan<- prometheus.Metric) {
+	am.Lock()
+	listeners := make([]listenerConn, 0, len(am.listenerMap))
+	// listeners in the map are running, so their conn is set
+	for id, adv := range am.listenerMap {
+		listeners = append(listeners, listenerConn{adv.conn, id, adv.config.AccountName})
+	}
+	am.Unlock()
+	collectConnected(ch, am.metrics.jsAdvisoryListenerConnected, listeners)
+}
+
 type jsAdvisoryFSWatcher struct {
 	sync.Mutex
-	am      *JSAdvisoryManager
-	logger  *logrus.Logger
-	stopCh  chan struct{}
-	watcher *fsnotify.Watcher
+	am           *JSAdvisoryManager
+	logger       *logrus.Logger
+	stopCh       chan struct{}
+	watcher      *fsnotify.Watcher
+	configErrors *configErrors
 }
 
 func newJetStreamAdvisoryFSWatcher(logger *logrus.Logger, am *JSAdvisoryManager) *jsAdvisoryFSWatcher {
 	return &jsAdvisoryFSWatcher{
-		logger: logger,
-		am:     am,
+		logger:       logger,
+		am:           am,
+		configErrors: newConfigErrors(am.metrics.jsAdvisoryFailedConfigs),
 	}
 }
 
 func (w *jsAdvisoryFSWatcher) start() error {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 	if w.watcher != nil {
 		return nil
 	}
@@ -845,8 +888,23 @@ func (w *jsAdvisoryFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *jsAdvisoryFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -869,15 +927,12 @@ func (w *jsAdvisoryFSWatcher) start() error {
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *jsAdvisoryFSWatcher) stop() {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 
 	if w.watcher == nil {
 		return
@@ -892,7 +947,8 @@ func (w *jsAdvisoryFSWatcher) stop() {
 func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			w.logger.Warnf("could not read advisory path: %s, error: %v", path, err)
+			w.configErrors.record(path, err)
+			w.logger.Errorf("could not read advisory path: %s, error: %v", path, err)
 			return nil
 		}
 
@@ -914,16 +970,25 @@ func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 			return nil
 		}
 
-		adv, err := NewJetStreamAdvisoryConfigFromFile(path)
-		if err != nil {
-			w.logger.Warnf("could not create advisory from path: %s, error: %v", path, err)
-			return nil
-		}
-
-		if err := w.am.Set(adv); err != nil {
-			w.logger.Warn(err)
-		}
+		w.load(path)
 		return nil
+	}
+}
+
+// load starts or updates the advisory configured in path, logging and
+// counting a failure.
+func (w *jsAdvisoryFSWatcher) load(path string) {
+	config, err := NewJetStreamAdvisoryConfigFromFile(path)
+	if err == nil {
+		err = w.am.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
+	}
+	w.configErrors.record(path, err)
+	if err != nil {
+		w.logger.Errorf("could not create advisory from path: %s, error: %v", path, err)
 	}
 }
 
@@ -934,6 +999,11 @@ func (w *jsAdvisoryFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	// ".", or as the removal of a file without a name
 	if filepath.Clean(path) == "." {
 		return nil
+	}
+
+	// a renamed file or directory no longer fails to load under its old path
+	if event.Has(fsnotify.Rename) {
+		w.configErrors.forget(path)
 	}
 
 	switch {
@@ -978,15 +1048,12 @@ func (w *jsAdvisoryFSWatcher) handleWriteEvent(path string) error {
 		return nil
 	}
 
-	config, err := NewJetStreamAdvisoryConfigFromFile(path)
-	if err != nil {
-		return fmt.Errorf("could not create advisory from path: %s, error: %v", path, err)
-	}
-
-	return w.am.Set(config)
+	w.load(path)
+	return nil
 }
 
 func (w *jsAdvisoryFSWatcher) handleRemoveEvent(path string) error {
+	w.configErrors.forget(path)
 	var removeIDs []string
 	configMap := w.am.ConfigMap()
 	dir := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)
