@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -194,8 +195,21 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 	}, []string{"name"})
 	registry.MustRegister(reconnectCtr)
 
+	// nats.go reports every failed attempt of a connection that keeps retrying,
+	// so log only the first one until it connects, and the first one that a server
+	// turned down: that needs an operator, and may follow an outage
+	var failed, turnedDown sync.Map
+	forgetFailures := func(c *nats.Conn) {
+		failed.Delete(c)
+		turnedDown.Delete(c)
+	}
 	natsOpts := append([]nats.Option{},
+		nats.ConnectHandler(func(c *nats.Conn) {
+			forgetFailures(c)
+			opts.Logger.Infof("%s connected to NATS Deployment: %s", c.Opts.Name, c.ConnectedAddr())
+		}),
 		nats.ReconnectHandler(func(c *nats.Conn) {
+			forgetFailures(c)
 			reconnectCtr.WithLabelValues(c.Opts.Name).Inc()
 			opts.Logger.Infof("%q reconnected to %v", c.Opts.Name, c.ConnectedAddr())
 		}),
@@ -205,6 +219,7 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 			}
 		}),
 		nats.ClosedHandler(func(c *nats.Conn) {
+			forgetFailures(c)
 			opts.Logger.Infof("%q connection closing", c.Opts.Name)
 		}),
 		nats.ErrorHandler(func(c *nats.Conn, s *nats.Subscription, err error) {
@@ -226,7 +241,28 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 
 	natsOpts = append(natsOpts, opts.NATSOpts...)
 
-	return newNatsConnPool(opts.Logger, natsDefaults, natsOpts)
+	cp := newNatsConnPool(natsDefaults, natsOpts)
+	cp.connectFailed = func(c *nats.Conn, user string, err error) {
+		_, logged := failed.LoadOrStore(c, struct{}{})
+		if !isNetworkError(err) {
+			_, logged = turnedDown.LoadOrStore(c, struct{}{})
+		}
+		if !logged {
+			opts.Logger.Warnf("%q could not connect with %s: %v", c.Opts.Name, user, err)
+		}
+	}
+	return cp
+}
+
+// isNetworkError returns whether a connect failed because no server could be
+// reached, and not because of credentials, TLS or a limit.
+func isNetworkError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		// TLS alerts are an OpError as well
+		return opErr.Op == "dial" || opErr.Op == "read" || opErr.Op == "write"
+	}
+	return errors.Is(err, nats.ErrNoServers) || errors.Is(err, io.EOF)
 }
 
 func (s *Surveyor) createStatszCollector() error {

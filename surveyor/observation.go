@@ -170,6 +170,9 @@ type ServiceObsConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -302,6 +305,9 @@ func (o *serviceObsListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	// legacy Credentials field
@@ -344,6 +350,9 @@ func (o *serviceObsListener) Start() error {
 	o.sub = sub
 	o.metrics.observationsGauge.Inc()
 	o.logger.Infof("started service observation for id: %s, service name: %s, topic: %s", o.config.ID, o.config.ServiceName, o.config.Topic)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("service observation for id: %s, service name: %s is not connected yet, retrying in the background", o.config.ID, o.config.ServiceName)
+	}
 	return nil
 }
 
@@ -492,10 +501,12 @@ func (om *ServiceObsManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, obs := range om.listenerMap {
-		obs.Stop()
+		wg.Go(obs.Stop)
 	}
-	om.metrics.observationsGauge.Set(0)
+	wg.Wait()
 	om.listenerMap = nil
 }
 
@@ -520,6 +531,13 @@ func (om *ServiceObsManager) ConfigMap() map[string]*ServiceObsConfig {
 // Set creates or updates an observation
 // if an observation exists with the same ID, it is updated
 // otherwise, a new observation is created
+//
+// Set returns nil even if the observation is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the observation may share the
+// connection of another config that is still retrying.
 func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	err := config.Validate()
 	if err != nil {
@@ -563,6 +581,8 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingObs, found = om.listenerMap[config.ID]
 	om.listenerMap[config.ID] = obs
 	om.Unlock()
 
@@ -703,6 +723,12 @@ func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 
 func (w *serviceObsFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	path := event.Name
+
+	// on macOS and BSD, fsnotify can report a deleted file as the creation of
+	// ".", or as the removal of a file without a name
+	if filepath.Clean(path) == "." {
+		return nil
+	}
 
 	switch {
 	case event.Has(fsnotify.Create):

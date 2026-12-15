@@ -30,13 +30,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/nats-io/nats-server/v2/server"
 	st "github.com/nats-io/nats-surveyor/test"
 	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus"
+	ptu "github.com/prometheus/client_golang/prometheus/testutil"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -350,6 +353,428 @@ func TestSurveyor_PooledConnSurvivesAuthorizationViolation(t *testing.T) {
 		}
 		return "", nil
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// recoveryServer runs a server from a config file on a fixed port, so that it
+// can be stopped, restarted and reloaded under a running surveyor.
+type recoveryServer struct {
+	t        *testing.T
+	confFile string
+	port     int
+	s        *server.Server
+}
+
+func newRecoveryServer(t *testing.T, appPassword string) *recoveryServer {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not pick a port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	rs := &recoveryServer{t: t, confFile: filepath.Join(t.TempDir(), "server.conf"), port: port}
+	rs.writeConf(appPassword)
+	return rs
+}
+
+func (rs *recoveryServer) writeConf(appPassword string) {
+	rs.t.Helper()
+	conf := fmt.Sprintf(`
+listen: 127.0.0.1:%d
+system_account: sys
+accounts {
+  app: { users: [{user: app, password: %q}] }
+  sys: { users: [{user: sys, password: sys}] }
+}
+`, rs.port, appPassword)
+	if err := os.WriteFile(rs.confFile, []byte(conf), 0o600); err != nil {
+		rs.t.Fatalf("could not write server config: %v", err)
+	}
+}
+
+func (rs *recoveryServer) start() {
+	rs.t.Helper()
+	opts, err := server.ProcessConfigFile(rs.confFile)
+	if err != nil {
+		rs.t.Fatalf("could not process server config: %v", err)
+	}
+	opts.NoLog = true
+	s, err := server.NewServer(opts)
+	if err != nil {
+		rs.t.Fatalf("could not create server: %v", err)
+	}
+	go s.Start()
+	if !s.ReadyForConnections(10 * time.Second) {
+		rs.t.Fatal("server not ready")
+	}
+	rs.s = s
+}
+
+func (rs *recoveryServer) stop() {
+	if rs.s != nil {
+		rs.s.Shutdown()
+		rs.s.WaitForShutdown()
+		rs.s = nil
+	}
+}
+
+func (rs *recoveryServer) url() string {
+	return fmt.Sprintf("nats://127.0.0.1:%d", rs.port)
+}
+
+func newRecoverySurveyor(t *testing.T, rs *recoveryServer, jsDir, obsDir string, more ...func(*Options)) *Surveyor {
+	t.Helper()
+	opts := getTestOptions()
+	opts.Credentials = ""
+	opts.NATSUser = "sys"
+	opts.NATSPassword = "sys"
+	opts.URLs = rs.url()
+	opts.JetStreamConfigDir = jsDir
+	opts.ObservationConfigDir = obsDir
+	opts.NATSOpts = []nats.Option{nats.ReconnectWait(50 * time.Millisecond)}
+	for _, o := range more {
+		o(opts)
+	}
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	return s
+}
+
+// The server is down when the config files are loaded, and rejects the
+// credentials once it is back. The log has to show the rejection, which needs an
+// operator, and not only the outage that came first. Once the server accepts the
+// credentials, the listeners have to receive without their files being touched.
+func TestListenerRecovery_RejectionAfterOutage(t *testing.T) {
+	rs := newRecoveryServer(t, "old")
+	rs.start()
+	defer rs.stop()
+
+	jsDir, obsDir := t.TempDir(), t.TempDir()
+	logger, logs := logtest.NewNullLogger()
+	s := newRecoverySurveyor(t, rs, jsDir, obsDir, func(o *Options) { o.Logger = logger })
+	defer s.Stop()
+
+	rs.stop()
+	if err := os.WriteFile(filepath.Join(jsDir, "app.json"), []byte(`{"name":"app","username":"app","password":"new"}`), 0o600); err != nil {
+		t.Fatalf("could not write advisory config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(obsDir, "svc.json"), []byte(`{"name":"svc","topic":"svc.latency","username":"app","password":"new"}`), 0o600); err != nil {
+		t.Fatalf("could not write observation config: %v", err)
+	}
+	eventually(t, func() (string, error) {
+		if n := countLogs(logs, "is not connected yet"); n != 2 {
+			return "waiting for the listeners to start", fmt.Errorf("%d started, want 2", n)
+		}
+		return "", nil
+	}, 10*time.Second, 10*time.Millisecond)
+
+	rs.start()
+	// the listeners have the same credentials, so they share a connection
+	rejections := func() int {
+		return countLogs(logs, "could not connect with user app: nats: Authorization Violation")
+	}
+	eventually(t, func() (string, error) {
+		if rejections() == 0 {
+			return "waiting for the rejection in the log", errors.New("not logged")
+		}
+		return "", nil
+	}, 10*time.Second, 10*time.Millisecond)
+	// several more rejected attempts
+	time.Sleep(500 * time.Millisecond)
+	if n := rejections(); n != 1 {
+		t.Errorf("rejection logged %d times, want 1", n)
+	}
+
+	rs.writeConf("new")
+	if err := rs.s.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	nc, err := nats.Connect(rs.url(), nats.UserInfo("app", "new"))
+	if err != nil {
+		t.Fatalf("app connect: %v", err)
+	}
+	defer nc.Close()
+	// neither message can be parsed, which the listeners count
+	advisories := s.JetStreamAdvisoryManager().metrics.jsAdvisoryParseErrorCtr.WithLabelValues("app")
+	observations := s.ServiceObservationManager().metrics.invalidObservationsReceived.WithLabelValues("svc", "")
+	eventually(t, func() (string, error) {
+		for _, subject := range []string{"$JS.EVENT.ADVISORY.TEST", "svc.latency"} {
+			if err := nc.Publish(subject, []byte("invalid")); err != nil {
+				return "publishing", err
+			}
+		}
+		if a, o := ptu.ToFloat64(advisories), ptu.ToFloat64(observations); a == 0 || o == 0 {
+			return "waiting for both listeners to receive", fmt.Errorf("received %v advisories and %v observations", a, o)
+		}
+		return "", nil
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
+// barrier holds each caller of wait until n of them wait at once. A caller that
+// is alone gives up after a second, and wait returns false.
+type barrier struct {
+	n       int32
+	waiting atomic.Int32
+	open    chan struct{}
+}
+
+func newBarrier(n int32) *barrier {
+	return &barrier{n: n, open: make(chan struct{})}
+}
+
+func (b *barrier) wait() bool {
+	if b.waiting.Add(1) == b.n {
+		close(b.open)
+	}
+	select {
+	case <-b.open:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+// barrierProvider makes Get or the Close of its connections wait for a barrier.
+type barrierProvider struct {
+	ConnProvider
+	get, close *barrier
+	alone      atomic.Bool // a call was not joined by the others
+}
+
+// wrappedConn is a Conn that can be embedded next to its method Conn.
+type wrappedConn = Conn
+
+type barrierCloseConn struct {
+	wrappedConn
+	p *barrierProvider
+}
+
+func (p *barrierProvider) Get(cfg *NatsContext) (Conn, error) {
+	if p.get != nil && !p.get.wait() {
+		p.alone.Store(true)
+	}
+	conn, err := p.ConnProvider.Get(cfg)
+	if err != nil || p.close == nil {
+		return conn, err
+	}
+	return &barrierCloseConn{conn, p}, nil
+}
+
+func (c *barrierCloseConn) Close() {
+	if !c.p.close.wait() {
+		c.p.alone.Store(true)
+	}
+	c.wrappedConn.Close()
+}
+
+// testListenerManager lets a test run against both managers.
+type testListenerManager struct {
+	set     func(id string) error
+	stop    func()
+	running *Gauge
+}
+
+func newTestListenerManagers(t *testing.T, s *server.Server, provider func(ConnProvider) ConnProvider) map[string]testListenerManager {
+	t.Helper()
+	opts := getTestOptions()
+	opts.Credentials = ""
+	opts.URLs = s.ClientURL()
+	newProvider := func() ConnProvider { return provider(newSurveyorConnPool(opts, prometheus.NewRegistry())) }
+	registry := prometheus.NewRegistry()
+	am := NewJetStreamAdvisoryManager(newProvider(), opts.Logger, NewJetStreamAdvisoryMetrics(registry, nil))
+	om := NewServiceObservationManager(newProvider(), opts.Logger, NewServiceObservationMetrics(registry, nil))
+	am.Start()
+	om.Start()
+	t.Cleanup(am.Stop)
+	t.Cleanup(om.Stop)
+	return map[string]testListenerManager{
+		"advisories": {func(id string) error {
+			return am.Set(&JSAdvisoryConfig{ID: id, AccountName: "a", Username: "app", Password: "s3cret"})
+		}, am.Stop, am.metrics.jsAdvisoriesGauge},
+		"observations": {func(id string) error {
+			return om.Set(&ServiceObsConfig{ID: id, ServiceName: "a", Topic: "a.topic", Username: "app", Password: "s3cret"})
+		}, om.Stop, om.metrics.observationsGauge},
+	}
+}
+
+// Two Sets of the same ID that overlap leave one listener. A second one would
+// count every message again, and keep running after the manager stopped.
+func TestListenerManager_OverlappingSets(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	for name, m := range newTestListenerManagers(t, s, func(p ConnProvider) ConnProvider {
+		return &barrierProvider{ConnProvider: p, get: newBarrier(2)}
+	}) {
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() { errs <- m.set("id") }()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("%s: set: %v", name, err)
+			}
+		}
+		if got := ptu.ToFloat64(m.running); got != 1 {
+			t.Errorf("%s: %v listeners running, want 1", name, got)
+		}
+		m.stop()
+		eventually(t, func() (string, error) {
+			if n := s.NumClients(); n != 0 {
+				return name + ": waiting for the connections to close", fmt.Errorf("%d still open", n)
+			}
+			return "", nil
+		}, defaultWaitFor, 10*time.Millisecond)
+	}
+}
+
+// Closing a connection waits while nats.go dials for it, so a manager must not
+// stop its listeners one after another.
+func TestListenerManager_StopsListenersConcurrently(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	var providers []*barrierProvider
+	for name, m := range newTestListenerManagers(t, s, func(p ConnProvider) ConnProvider {
+		bp := &barrierProvider{ConnProvider: p, close: newBarrier(3)}
+		providers = append(providers, bp)
+		return bp
+	}) {
+		for i := range 3 {
+			if err := m.set(fmt.Sprint(i)); err != nil {
+				t.Fatalf("%s: set: %v", name, err)
+			}
+		}
+		m.stop()
+	}
+	for _, p := range providers {
+		if p.alone.Load() {
+			t.Error("a listener was stopped alone, not with the others")
+		}
+	}
+}
+
+// stopRaceProvider holds the second Get, and the Close of the first connection,
+// until released.
+type stopRaceProvider struct {
+	ConnProvider
+	gets                      atomic.Int32
+	getting, closing          chan struct{}
+	releaseGet, releaseClosed chan struct{}
+}
+
+type stopRaceConn struct {
+	wrappedConn
+	p *stopRaceProvider
+}
+
+func (p *stopRaceProvider) Get(cfg *NatsContext) (Conn, error) {
+	first := p.gets.Add(1) == 1
+	if !first {
+		close(p.getting)
+		<-p.releaseGet
+	}
+	conn, err := p.ConnProvider.Get(cfg)
+	if err != nil || !first {
+		return conn, err
+	}
+	return &stopRaceConn{conn, p}, nil
+}
+
+func (c *stopRaceConn) Close() {
+	close(c.p.closing)
+	<-c.p.releaseClosed
+	c.wrappedConn.Close()
+}
+
+// A listener that starts while its manager stops is stopped by Set. It must not
+// be subtracted twice from the number of running listeners.
+func TestListenerManager_SetDuringStop(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	var order []*stopRaceProvider // advisories first
+	managers := newTestListenerManagers(t, s, func(p ConnProvider) ConnProvider {
+		rp := &stopRaceProvider{
+			ConnProvider: p,
+			getting:      make(chan struct{}), closing: make(chan struct{}),
+			releaseGet: make(chan struct{}), releaseClosed: make(chan struct{}),
+		}
+		order = append(order, rp)
+		return rp
+	})
+	for i, name := range []string{"advisories", "observations"} {
+		m, p := managers[name], order[i]
+		if err := m.set("running"); err != nil {
+			t.Fatalf("%s: set: %v", name, err)
+		}
+		setErr := make(chan error, 1)
+		go func() { setErr <- m.set("starting") }()
+		<-p.getting
+
+		stopped := make(chan struct{})
+		go func() {
+			m.stop()
+			close(stopped)
+		}()
+		<-p.closing
+		close(p.releaseGet)
+		eventually(t, func() (string, error) {
+			if got := ptu.ToFloat64(m.running); got != 1 {
+				return name + ": waiting for the second listener to start", fmt.Errorf("%v running", got)
+			}
+			return "", nil
+		}, defaultWaitFor, time.Millisecond)
+		close(p.releaseClosed)
+		<-stopped
+		if err := <-setErr; err == nil {
+			t.Errorf("%s: Set succeeded on a stopped manager", name)
+		}
+		if got := ptu.ToFloat64(m.running); got != 0 {
+			t.Errorf("%s: %v listeners running after the stop, want 0", name, got)
+		}
+	}
+}
+
+// On macOS and BSD, fsnotify can report a deleted file as the creation of ".",
+// or as the removal of a file without a name. The first would load every JSON
+// file below the working directory, which has valid ones here, and the second
+// would stop every listener whose config has an absolute path.
+func TestSurveyor_WatchersIgnoreStrayEvents(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	am, om := s.JetStreamAdvisoryManager(), s.ServiceObservationManager()
+	path := filepath.Join(t.TempDir(), "a.json")
+	if err := am.Set(&JSAdvisoryConfig{ID: path, AccountName: "a", Username: "a", Password: "a"}); err != nil {
+		t.Fatalf("set advisory: %v", err)
+	}
+	if err := om.Set(&ServiceObsConfig{ID: path, ServiceName: "a", Topic: "a.topic", Username: "a", Password: "a"}); err != nil {
+		t.Fatalf("set observation: %v", err)
+	}
+	for _, event := range []fsnotify.Event{{Name: ".", Op: fsnotify.Create}, {Op: fsnotify.Remove}} {
+		for name, handle := range map[string]func(fsnotify.Event) error{"advisories": s.jsAdvisoryFSWatcher.handleWatcherEvent, "observations": s.serviceObsFSWatcher.handleWatcherEvent} {
+			if err := handle(event); err != nil {
+				t.Errorf("%s: event %v: %v", name, event, err)
+			}
+		}
+		advs, obs := am.ConfigMap(), om.ConfigMap()
+		if len(advs) != 1 || advs[path] == nil || len(obs) != 1 || obs[path] == nil {
+			t.Errorf("after event %v: %d advisories and %d observations, want only %s", event, len(advs), len(obs), path)
+		}
+	}
 }
 
 func TestSurveyor_Account(t *testing.T) {
@@ -873,6 +1298,34 @@ func TestSurveyor_NoServer(t *testing.T) {
 	}
 }
 
+// A listener started earlier with the statz credentials leaves a connection
+// that keeps retrying in the pool, which Start must not share: the statz
+// connection still fails fast.
+func TestSurveyor_NoServerWithListenerConn(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	port := ns.Addr().(*net.TCPAddr).Port
+	ns.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = fmt.Sprintf("nats://127.0.0.1:%d", port)
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	am := s.JetStreamAdvisoryManager()
+	am.Start()
+	defer am.Stop()
+	if err := am.Set(&JSAdvisoryConfig{ID: "id", AccountName: "acc", Credentials: st.SystemCreds}); err != nil {
+		t.Fatalf("Set while the server is unreachable: %v", err)
+	}
+
+	err = s.Start()
+	defer s.Stop()
+	if err == nil {
+		t.Fatal("Start succeeded without a connection")
+	}
+}
+
 func TestSurveyor_NoSystemAccount(t *testing.T) {
 	ns := st.StartBasicServer()
 	defer ns.Shutdown()
@@ -1052,12 +1505,12 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 
 	// each failing entry sorts before a valid one, which an aborted walk
 	// would leave unloaded
-	setUpDir := func(good, badAuth string) (string, []string) {
+	setUpDir := func(good, missingCreds string) (string, []string) {
 		dir := t.TempDir()
 		for name, content := range map[string]string{
 			"a_invalid.json":    `{}`,
 			"b_good.json":       good,
-			"c_badauth.json":    badAuth,
+			"c_badcreds.json":   missingCreds,
 			"d_good.json":       good,
 			"f_sub/g_good.json": good,
 		} {
@@ -1080,8 +1533,8 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 			filepath.Join(dir, "f_sub", "g_good.json"),
 		}
 	}
-	advDir, wantAdv := setUpDir(`{"name":"a","username":"a","password":"a"}`, `{"name":"z","username":"z","password":"z"}`)
-	obsDir, wantObs := setUpDir(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`, `{"name":"z","topic":"z.topic","username":"z","password":"z"}`)
+	advDir, wantAdv := setUpDir(`{"name":"a","username":"a","password":"a"}`, `{"name":"z","credential":"missing.creds"}`)
+	obsDir, wantObs := setUpDir(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`, `{"name":"z","topic":"z.topic","credential":"missing.creds"}`)
 
 	logger, logs := logtest.NewNullLogger()
 	opts := getTestOptions()
@@ -1106,8 +1559,8 @@ func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
 		t.Errorf("loaded observations %v, want %v", got, wantObs)
 	}
 	for _, failing := range []string{
-		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badauth.json"),
-		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badauth.json"),
+		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badcreds.json"),
+		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badcreds.json"),
 	} {
 		if !slices.ContainsFunc(logs.AllEntries(), func(e *logrus.Entry) bool {
 			return e.Level == logrus.WarnLevel && strings.Contains(e.Message, failing)
@@ -1540,4 +1993,24 @@ func parseLabels(line string) (string, map[string]string) {
 		labels[key] = value
 	}
 	return metric, labels
+}
+
+func TestIsNetworkError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nats.ErrNoServers, true},
+		{io.EOF, true},
+		{fmt.Errorf("connect: %w", &net.OpError{Op: "dial", Err: errors.New("connection refused")}), true},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
+		{&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")}, false},
+		{x509.UnknownAuthorityError{}, false},
+		{nats.ErrAuthorization, false},
+		{nats.ErrMaxConnectionsExceeded, false},
+	} {
+		if got := isNetworkError(tc.err); got != tc.want {
+			t.Errorf("isNetworkError(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
 }

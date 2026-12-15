@@ -304,6 +304,9 @@ type JSAdvisoryConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -451,6 +454,9 @@ func (o *jsAdvisoryListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	return natsCtx
@@ -501,6 +507,9 @@ func (o *jsAdvisoryListener) Start() error {
 	o.subAdvisory = subAdvisory
 	o.subMetric = subMetric
 	o.logger.Infof("started JetStream advisory for id: %s, account name: %s, advisory topic: %s, metric topic: %s", o.config.ID, o.config.AccountName, api.JSAdvisoryPrefix, api.JSMetricPrefix)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("JetStream advisory for id: %s, account name: %s is not connected yet, retrying in the background", o.config.ID, o.config.AccountName)
+	}
 	o.metrics.jsAdvisoriesGauge.Inc()
 	return nil
 }
@@ -698,10 +707,12 @@ func (am *JSAdvisoryManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, adv := range am.listenerMap {
-		adv.Stop()
+		wg.Go(adv.Stop)
 	}
-	am.metrics.jsAdvisoriesGauge.Set(0)
+	wg.Wait()
 	am.listenerMap = nil
 }
 
@@ -726,6 +737,13 @@ func (am *JSAdvisoryManager) ConfigMap() map[string]*JSAdvisoryConfig {
 // Set creates or updates an advisory
 // if an advisory exists with the same ID, it is updated
 // otherwise, a new advisory is created
+//
+// Set returns nil even if the advisory is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the advisory may share the
+// connection of another config that is still retrying.
 func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	err := config.Validate()
 	if err != nil {
@@ -769,6 +787,8 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingAdv, found = am.listenerMap[config.ID]
 	am.listenerMap[config.ID] = adv
 	am.Unlock()
 
@@ -909,6 +929,12 @@ func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 
 func (w *jsAdvisoryFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	path := event.Name
+
+	// on macOS and BSD, fsnotify can report a deleted file as the creation of
+	// ".", or as the removal of a file without a name
+	if filepath.Clean(path) == "." {
+		return nil
+	}
 
 	switch {
 	case event.Has(fsnotify.Create):
