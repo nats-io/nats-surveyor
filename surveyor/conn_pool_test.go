@@ -1,6 +1,7 @@
 package surveyor
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	natsservertest "github.com/nats-io/nats-server/v2/test"
-	"github.com/sirupsen/logrus"
 	testifyAssert "github.com/stretchr/testify/assert"
 )
 
@@ -36,7 +36,7 @@ func TestConnPool(t *testing.T) {
 	natsOptions := []nats.Option{
 		nats.MaxReconnects(10240),
 	}
-	cp := newNatsConnPool(logrus.New(), natsDefaults, natsOptions)
+	cp := newNatsConnPool(natsDefaults, natsOptions)
 
 	var c1, c2, c3 Conn
 	var c1e, c2e, c3e error
@@ -106,10 +106,8 @@ func writeTempFile(t *testing.T, contents string) string {
 
 func newPoolForTest(t *testing.T, url string) *natsConnPool {
 	t.Helper()
-	l := logrus.New()
-	l.SetLevel(logrus.ErrorLevel)
 	def := &natsContextDefaults{Name: "test", URL: url}
-	return newNatsConnPool(l, def, nil)
+	return newNatsConnPool(def, nil)
 }
 
 func runTokenServer(t *testing.T, token string) *server.Server {
@@ -230,5 +228,193 @@ func TestConnPool_TokenFile_TakesPrecedence_Over_StaticToken(t *testing.T) {
 
 	if !conn.IsConnected() {
 		t.Fatal("expected connected")
+	}
+}
+
+// The pool's base options are shared by concurrent Gets for different
+// credentials, so Get must not write into their spare capacity.
+func TestConnPool_GetDoesNotModifyBaseOptions(t *testing.T) {
+	s := runUserPassServer(t, "user", "pass")
+	base := make([]nats.Option, 0, 8)
+	cp := newNatsConnPool(&natsContextDefaults{URL: s.ClientURL()}, base)
+
+	conn, err := cp.Get(&NatsContext{
+		Username: "user",
+		Password: "pass",
+		// also catches clipping only after NatsOpts are appended
+		NatsOpts: []nats.Option{nats.MaxReconnects(5)},
+	})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer conn.Close()
+
+	for i, opt := range base[:cap(base)] {
+		if opt != nil {
+			t.Fatalf("Get wrote into the pool's base options at index %d", i)
+		}
+	}
+}
+
+// A cached connection that is reconnecting recovers by itself, so Get must
+// share it rather than dial another one for the same credentials.
+func TestConnPool_GetReusesReconnectingConn(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	cp := newPoolForTest(t, s.ClientURL())
+	cfg := &NatsContext{Username: "app", Password: "s3cret", RetryOnFailedConnect: true}
+	first, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer first.Close()
+
+	s.Shutdown()
+	eventually(t, func() (string, error) {
+		if first.IsConnected() {
+			return "waiting for disconnect", fmt.Errorf("status %v", first.Conn().Status())
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	second, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get while reconnecting failed: %v", err)
+	}
+	defer second.Close()
+	if second != first {
+		t.Fatal("Get dialed another connection while the cached one was reconnecting")
+	}
+}
+
+// A context without RetryOnFailedConnect expects Get to fail while the server
+// is down, also if another user of the pool holds a connection to it.
+func TestConnPool_GetFailsFastWhileReconnecting(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	cp := newPoolForTest(t, s.ClientURL())
+	cfg := &NatsContext{Username: "app", Password: "s3cret"}
+	first, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer first.Close()
+
+	s.Shutdown()
+	eventually(t, func() (string, error) {
+		if first.IsConnected() {
+			return "waiting for disconnect", fmt.Errorf("status %v", first.Conn().Status())
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	if c, err := cp.Get(cfg); err == nil {
+		c.Close()
+		t.Fatal("Get succeeded while the server is down")
+	}
+}
+
+// A context that retries on a failed connect gets its own connection, so a
+// context that expects Get to fail fast never shares one that is still
+// connecting.
+func TestConnPool_RetryOnFailedConnectGetsOwnConn(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	cp := newPoolForTest(t, s.ClientURL())
+	cfg := &NatsContext{Username: "app", Password: "s3cret"}
+	retryCfg := &NatsContext{Username: "app", Password: "s3cret", RetryOnFailedConnect: true}
+
+	plain, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer plain.Close()
+	retrying, err := cp.Get(retryCfg)
+	if err != nil {
+		t.Fatalf("Get with RetryOnFailedConnect failed: %v", err)
+	}
+	defer retrying.Close()
+	if plain == retrying {
+		t.Fatal("contexts that differ in RetryOnFailedConnect share a connection")
+	}
+	if plain.Conn().Opts.RetryOnFailedConnect {
+		t.Fatal("connection without RetryOnFailedConnect in its context retries")
+	}
+	if !retrying.Conn().Opts.RetryOnFailedConnect {
+		t.Fatal("connection with RetryOnFailedConnect in its context does not retry")
+	}
+
+	// with the server down, only the retrying context gets a connection
+	s.Shutdown()
+	other := &NatsContext{Name: "other", Username: "app", Password: "s3cret"}
+	if c, err := cp.Get(other); err == nil {
+		c.Close()
+		t.Fatal("Get without RetryOnFailedConnect succeeded while the server is down")
+	}
+	other.RetryOnFailedConnect = true
+	c, err := cp.Get(other)
+	if err != nil {
+		t.Fatalf("Get with RetryOnFailedConnect while the server is down: %v", err)
+	}
+	c.Close()
+}
+
+// A cached connection that nats.go closed, for example after a server error,
+// does not recover, so Get must dial another one.
+func TestConnPool_GetReplacesClosedConn(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	cp := newPoolForTest(t, s.ClientURL())
+	cfg := &NatsContext{Username: "app", Password: "s3cret"}
+	first, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer first.Close()
+	first.Conn().Close()
+
+	second, err := cp.Get(cfg)
+	if err != nil {
+		t.Fatalf("Get after the cached connection closed failed: %v", err)
+	}
+	defer second.Close()
+	if second.IsClosed() {
+		t.Fatal("Get returned the closed connection")
+	}
+}
+
+// Surveyors built from the same Options share a pool, so closing the pool must
+// leave a connection to its last user.
+func TestConnPool_CloseLeavesConnInUseOpen(t *testing.T) {
+	s := runUserPassServer(t, "app", "s3cret")
+	cp := newPoolForTest(t, s.ClientURL())
+	conn, err := cp.Get(&NatsContext{Username: "app", Password: "s3cret"})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	cp.Close(true)
+	if conn.IsClosed() {
+		t.Fatal("Close(true) closed a connection still in use")
+	}
+	conn.Close()
+	if !conn.IsClosed() {
+		t.Fatal("returning the last user left the connection open")
+	}
+}
+
+// Every listener logs with the client name of surveyor, so the user tells them
+// apart. It must not contain a secret.
+func TestNatsContext_User(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  NatsContext
+		want string
+	}{
+		{NatsContext{Credentials: "a.creds"}, "credentials a.creds"},
+		{NatsContext{Nkey: "a.nk"}, "nkey a.nk"},
+		{NatsContext{JWT: "secret", Seed: "secret"}, "a JWT"},
+		{NatsContext{Username: "a", Password: "secret"}, "user a"},
+		{NatsContext{Token: "secret"}, "a token"},
+		{NatsContext{TokenFile: "a.token"}, "a token"},
+		{NatsContext{}, "no credentials"},
+	} {
+		if got := tc.cfg.user(); got != tc.want {
+			t.Errorf("user() = %q, want %q", got, tc.want)
+		}
 	}
 }

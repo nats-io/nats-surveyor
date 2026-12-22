@@ -45,7 +45,9 @@ var (
 )
 
 type JSAdvisoryMetrics struct {
-	jsAdvisoriesGauge *Gauge
+	jsAdvisoriesGauge           *Gauge
+	jsAdvisoryListenerConnected *GaugeVec // collected by JSAdvisoryManager
+	jsAdvisoryFailedConfigs     *Gauge
 
 	jsAPIAuditCtr           *CounterVec
 	jsDeliveryExceededCtr   *CounterVec
@@ -74,6 +76,19 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 		jsAdvisoriesGauge: newGauge(
 			prometheus.BuildFQName("nats", "jetstream", "advisory_count"),
 			"Number of JetStream Advisory listeners that are running",
+			constLabels,
+		),
+
+		jsAdvisoryListenerConnected: newGaugeVec(
+			prometheus.BuildFQName("nats", "jetstream", "advisory_listener_connected"),
+			"Whether the connection of a JetStream Advisory listener is connected (1) or not (0)",
+			constLabels,
+			[]string{"listener_id", "account"},
+		),
+
+		jsAdvisoryFailedConfigs: newGauge(
+			prometheus.BuildFQName("nats", "jetstream", "advisory_failed_configs"),
+			"Number of JetStream Advisory config files and directories that currently fail to load",
 			constLabels,
 		),
 
@@ -231,6 +246,7 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 	registry.MustRegister(metrics.jsAckMetricDelay)
 	registry.MustRegister(metrics.jsAckMetricDeliveries)
 	registry.MustRegister(metrics.jsAdvisoriesGauge)
+	registry.MustRegister(metrics.jsAdvisoryFailedConfigs)
 	registry.MustRegister(metrics.jsUnknownAdvisoryCtr)
 	registry.MustRegister(metrics.jsTotalAdvisoryCtr)
 	registry.MustRegister(metrics.jsAdvisoryParseErrorCtr)
@@ -254,6 +270,8 @@ func NewJetStreamAdvisoryMetrics(registry *prometheus.Registry, constLabels prom
 func (m *JSAdvisoryMetrics) MetricInfos() []MetricInfo {
 	return []MetricInfo{
 		m.jsAdvisoriesGauge,
+		m.jsAdvisoryListenerConnected,
+		m.jsAdvisoryFailedConfigs,
 		m.jsAPIAuditCtr,
 		m.jsDeliveryExceededCtr,
 		m.jsDeliveryTerminatedCtr,
@@ -304,6 +322,9 @@ type JSAdvisoryConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -345,6 +366,8 @@ func (o *JSAdvisoryConfig) Validate() error {
 	if o.ExternalAccountConfig != nil {
 		if o.ExternalAccountConfig.MetricsSubject == "" {
 			errs = append(errs, fmt.Errorf("external_account_config.metrics_subject is required when importing metrics from external accounts"))
+		} else if err := validateSubject("external_account_config.metrics_subject", o.ExternalAccountConfig.MetricsSubject); err != nil {
+			errs = append(errs, err)
 		}
 		metricsTokens := strings.Split(o.ExternalAccountConfig.MetricsSubject, ".")
 		switch {
@@ -358,6 +381,8 @@ func (o *JSAdvisoryConfig) Validate() error {
 
 		if o.ExternalAccountConfig.AdvisorySubject == "" {
 			errs = append(errs, fmt.Errorf("external_account_config.advisory_subject is required when importing advisories from external accounts"))
+		} else if err := validateSubject("external_account_config.advisory_subject", o.ExternalAccountConfig.AdvisorySubject); err != nil {
+			errs = append(errs, err)
 		}
 		advisoryTokens := strings.Split(o.ExternalAccountConfig.AdvisorySubject, ".")
 		switch {
@@ -447,6 +472,9 @@ func (o *jsAdvisoryListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	return natsCtx
@@ -497,6 +525,9 @@ func (o *jsAdvisoryListener) Start() error {
 	o.subAdvisory = subAdvisory
 	o.subMetric = subMetric
 	o.logger.Infof("started JetStream advisory for id: %s, account name: %s, advisory topic: %s, metric topic: %s", o.config.ID, o.config.AccountName, api.JSAdvisoryPrefix, api.JSMetricPrefix)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("JetStream advisory for id: %s, account name: %s is not connected yet, retrying in the background", o.config.ID, o.config.AccountName)
+	}
 	o.metrics.jsAdvisoriesGauge.Inc()
 	return nil
 }
@@ -595,10 +626,13 @@ func (o *jsAdvisoryListener) advisoryHandler(m *nats.Msg) {
 		o.metrics.jsRestoreDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
 
 	case *advisory.JSSnapshotCreateAdvisoryV1:
-		o.metrics.jsSnapshotSizeCtr.WithLabelValues(accountName, event.Stream).Add(float64(event.BlkSize * event.NumBlks))
+		o.metrics.jsSnapshotSizeCtr.WithLabelValues(accountName, event.Stream).Add(float64(event.State.Bytes))
 
 	case *advisory.JSSnapshotCompleteAdvisoryV1:
-		o.metrics.jsSnapthotDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
+		// Since nats-server 2.15 failed snapshots also send a complete advisory, with Error set.
+		if event.Error == "" {
+			o.metrics.jsSnapthotDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
+		}
 
 	case *advisory.JSConsumerLeaderElectedV1:
 		o.metrics.jsConsumerLeaderElected.WithLabelValues(accountName, event.Stream).Inc()
@@ -652,6 +686,7 @@ type JSAdvisoryManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*jsAdvisoryListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *JSAdvisoryMetrics
 }
@@ -674,6 +709,7 @@ func (am *JSAdvisoryManager) Start() {
 	}
 
 	am.listenerMap = map[string]*jsAdvisoryListener{}
+	am.runs++
 }
 
 // IsRunning returns true if the advisory manager is running or false if it is stopped
@@ -691,10 +727,12 @@ func (am *JSAdvisoryManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, adv := range am.listenerMap {
-		adv.Stop()
+		wg.Go(adv.Stop)
 	}
-	am.metrics.jsAdvisoriesGauge.Set(0)
+	wg.Wait()
 	am.listenerMap = nil
 }
 
@@ -719,6 +757,13 @@ func (am *JSAdvisoryManager) ConfigMap() map[string]*JSAdvisoryConfig {
 // Set creates or updates an advisory
 // if an advisory exists with the same ID, it is updated
 // otherwise, a new advisory is created
+//
+// Set returns nil even if the advisory is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the advisory may share the
+// connection of another config that is still retrying.
 func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	err := config.Validate()
 	if err != nil {
@@ -731,10 +776,11 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	am.Lock()
 	if am.listenerMap == nil {
 		am.Unlock()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
 	existingAdv, found := am.listenerMap[config.ID]
+	runs := am.runs
 	am.Unlock()
 
 	if found && reflect.DeepEqual(config, existingAdv.config) {
@@ -756,12 +802,15 @@ func (am *JSAdvisoryManager) Set(config *JSAdvisoryConfig) error {
 	}
 
 	am.Lock()
-	if am.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if am.listenerMap == nil || am.runs != runs {
 		am.Unlock()
 		adv.Stop()
-		return fmt.Errorf("advisory manager is stopped; could not set advisory for id: %s, account name: %s", config.ID, config.AccountName)
+		return fmt.Errorf("advisory %w; could not set advisory for id: %s, account name: %s", errManagerStopped, config.ID, config.AccountName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingAdv, found = am.listenerMap[config.ID]
 	am.listenerMap[config.ID] = adv
 	am.Unlock()
 
@@ -792,24 +841,45 @@ func (am *JSAdvisoryManager) Delete(id string) error {
 	return nil
 }
 
+// Describe implements prometheus.Collector.
+func (am *JSAdvisoryManager) Describe(ch chan<- *prometheus.Desc) {
+	ch <- am.metrics.jsAdvisoryListenerConnected.Desc()
+}
+
+// Collect implements prometheus.Collector, reporting whether each advisory's
+// connection is connected.
+func (am *JSAdvisoryManager) Collect(ch chan<- prometheus.Metric) {
+	am.Lock()
+	listeners := make([]listenerConn, 0, len(am.listenerMap))
+	// listeners in the map are running, so their conn is set
+	for id, adv := range am.listenerMap {
+		listeners = append(listeners, listenerConn{adv.conn, id, adv.config.AccountName})
+	}
+	am.Unlock()
+	collectConnected(ch, am.metrics.jsAdvisoryListenerConnected, listeners)
+}
+
 type jsAdvisoryFSWatcher struct {
 	sync.Mutex
-	am      *JSAdvisoryManager
-	logger  *logrus.Logger
-	stopCh  chan struct{}
-	watcher *fsnotify.Watcher
+	am           *JSAdvisoryManager
+	logger       *logrus.Logger
+	stopCh       chan struct{}
+	watcher      *fsnotify.Watcher
+	configErrors *configErrors
 }
 
 func newJetStreamAdvisoryFSWatcher(logger *logrus.Logger, am *JSAdvisoryManager) *jsAdvisoryFSWatcher {
 	return &jsAdvisoryFSWatcher{
-		logger: logger,
-		am:     am,
+		logger:       logger,
+		am:           am,
+		configErrors: newConfigErrors(am.metrics.jsAdvisoryFailedConfigs),
 	}
 }
 
 func (w *jsAdvisoryFSWatcher) start() error {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 	if w.watcher != nil {
 		return nil
 	}
@@ -818,8 +888,23 @@ func (w *jsAdvisoryFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *jsAdvisoryFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -830,20 +915,24 @@ func (w *jsAdvisoryFSWatcher) start() error {
 				if err := w.handleWatcherEvent(event); err != nil {
 					w.logger.Warn(err)
 				}
+			// Errors is unbuffered: fsnotify delivers no further events until an
+			// error is received or the watcher is closed
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				w.logger.Warnf("JetStream advisories filesystem watcher error: %v", err)
 			case <-stopCh:
 				return
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *jsAdvisoryFSWatcher) stop() {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 
 	if w.watcher == nil {
 		return
@@ -854,10 +943,13 @@ func (w *jsAdvisoryFSWatcher) stop() {
 	w.watcher = nil
 }
 
+// startAdvisoriesInDir logs entries that fail to load and continues the walk.
 func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			w.configErrors.record(path, err)
+			w.logger.Errorf("could not read advisory path: %s, error: %v", path, err)
+			return nil
 		}
 
 		// skip directories starting with '..'
@@ -878,17 +970,41 @@ func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 			return nil
 		}
 
-		adv, err := NewJetStreamAdvisoryConfigFromFile(path)
-		if err != nil {
-			return fmt.Errorf("could not create advisory from path: %s, error: %v", path, err)
-		}
+		w.load(path)
+		return nil
+	}
+}
 
-		return w.am.Set(adv)
+// load starts or updates the advisory configured in path, logging and
+// counting a failure.
+func (w *jsAdvisoryFSWatcher) load(path string) {
+	config, err := NewJetStreamAdvisoryConfigFromFile(path)
+	if err == nil {
+		err = w.am.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
+	}
+	w.configErrors.record(path, err)
+	if err != nil {
+		w.logger.Errorf("could not create advisory from path: %s, error: %v", path, err)
 	}
 }
 
 func (w *jsAdvisoryFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	path := event.Name
+
+	// on macOS and BSD, fsnotify can report a deleted file as the creation of
+	// ".", or as the removal of a file without a name
+	if filepath.Clean(path) == "." {
+		return nil
+	}
+
+	// a renamed file or directory no longer fails to load under its old path
+	if event.Has(fsnotify.Rename) {
+		w.configErrors.forget(path)
+	}
 
 	switch {
 	case event.Has(fsnotify.Create):
@@ -932,15 +1048,12 @@ func (w *jsAdvisoryFSWatcher) handleWriteEvent(path string) error {
 		return nil
 	}
 
-	config, err := NewJetStreamAdvisoryConfigFromFile(path)
-	if err != nil {
-		return fmt.Errorf("could not create advisory from path: %s, error: %v", path, err)
-	}
-
-	return w.am.Set(config)
+	w.load(path)
+	return nil
 }
 
 func (w *jsAdvisoryFSWatcher) handleRemoveEvent(path string) error {
+	w.configErrors.forget(path)
 	var removeIDs []string
 	configMap := w.am.ConfigMap()
 	dir := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)

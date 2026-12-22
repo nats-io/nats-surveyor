@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/nats-io/nats.go"
-	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -44,6 +43,12 @@ type NatsContext struct {
 	// only passed programmatically
 	NatsOptsID string        `json:"nats_opts_id"`
 	NatsOpts   []nats.Option `json:"-"`
+	// RetryOnFailedConnect makes the connection keep connecting in the
+	// background when its first connect fails, so Get returns a connection that
+	// is not connected yet instead of an error. It is part of the pool key, so
+	// such a connection is never shared with a context that expects Get to fail
+	// fast. NatsOpts come after it and can turn it off.
+	RetryOnFailedConnect bool `json:"retry_on_failed_connect,omitempty"`
 }
 
 func (c *NatsContext) copy() *NatsContext {
@@ -52,6 +57,23 @@ func (c *NatsContext) copy() *NatsContext {
 	}
 	cp := *c
 	return &cp
+}
+
+// user describes whose credentials a context has, for logs.
+func (c *NatsContext) user() string {
+	switch {
+	case c.Credentials != "":
+		return "credentials " + c.Credentials
+	case c.Nkey != "":
+		return "nkey " + c.Nkey
+	case c.JWT != "":
+		return "a JWT"
+	case c.Username != "":
+		return "user " + c.Username
+	case c.Token != "" || c.TokenFile != "":
+		return "a token"
+	}
+	return "no credentials"
 }
 
 func (c *NatsContext) hash() (string, error) {
@@ -150,20 +172,18 @@ func (pc *pooledNatsConn) ReturnToPool() {
 type natsConnPool struct {
 	cache        map[string]*pooledNatsConn
 	cacheMu      sync.Mutex
-	openConns    []*pooledNatsConn
-	openMu       sync.Mutex
-	logger       *logrus.Logger
 	group        *singleflight.Group
 	natsDefaults *natsContextDefaults
 	natsOpts     []nats.Option
+	// connectFailed is called for every failed attempt to connect, unless
+	// natsOpts or the options of a context have a ReconnectErrHandler
+	connectFailed func(c *nats.Conn, user string, err error)
 }
 
-func newNatsConnPool(logger *logrus.Logger, natsDefaults *natsContextDefaults, natsOpts []nats.Option) *natsConnPool {
+func newNatsConnPool(natsDefaults *natsContextDefaults, natsOpts []nats.Option) *natsConnPool {
 	return &natsConnPool{
 		cache:        make(map[string]*pooledNatsConn, 0),
-		openConns:    make([]*pooledNatsConn, 0),
 		group:        &singleflight.Group{},
-		logger:       logger,
 		natsDefaults: natsDefaults,
 		natsOpts:     natsOpts,
 	}
@@ -171,18 +191,9 @@ func newNatsConnPool(logger *logrus.Logger, natsDefaults *natsContextDefaults, n
 
 const getPooledConnMaxTries = 10
 
-func (cp *natsConnPool) Close(force bool) {
-	cp.openMu.Lock()
-	defer cp.openMu.Unlock()
-
-	for _, c := range cp.openConns {
-		if force {
-			c.nc.Close()
-		} else {
-			c.Close()
-		}
-	}
-}
+// Close does nothing: each pooled connection is closed when its last user
+// returns it, and a connection in use may belong to another user of the pool.
+func (cp *natsConnPool) Close(bool) {}
 
 // Get returns a *pooledNatsConn
 func (cp *natsConnPool) Get(cfg *NatsContext) (Conn, error) {
@@ -243,26 +254,27 @@ func (cp *natsConnPool) getPooledConn(key string, cfg *NatsContext) (*pooledNats
 	conn, err, _ := cp.group.Do(key, func() (any, error) {
 		cp.cacheMu.Lock()
 		pooledConn, ok := cp.cache[key]
-		if ok {
-			if pooledConn.IsConnected() {
-				cp.cacheMu.Unlock()
-				return pooledConn, nil
-			}
-			if !pooledConn.IsClosed() {
-				cp.openMu.Lock()
-				openConnections := []*pooledNatsConn{pooledConn}
-				for _, c := range cp.openConns {
-					if !c.IsClosed() {
-						openConnections = append(openConnections, c)
-					}
-				}
-				cp.openConns = openConnections
-				cp.openMu.Unlock()
-			}
-		}
 		cp.cacheMu.Unlock()
+		// a connection that is reconnecting recovers by itself, so share it
+		// instead of dialing another one for the same credentials, unless the
+		// caller expects Get to fail while the server is unreachable
+		if ok && !pooledConn.IsClosed() && (cfg.RetryOnFailedConnect || pooledConn.IsConnected()) {
+			return pooledConn, nil
+		}
 
-		opts := append(cp.natsOpts, cfg.NatsOpts...)
+		// a new slice, as concurrent Gets for other credentials share cp.natsOpts
+		var opts []nats.Option
+		if cp.connectFailed != nil {
+			user := cfg.user()
+			opts = append(opts, nats.ReconnectErrHandler(func(c *nats.Conn, err error) {
+				cp.connectFailed(c, user, err)
+			}))
+		}
+		opts = append(opts, cp.natsOpts...)
+		if cfg.RetryOnFailedConnect {
+			opts = append(opts, nats.RetryOnFailedConnect(true))
+		}
+		opts = append(opts, cfg.NatsOpts...)
 
 		if cfg.TokenFile != "" && cfg.Username != "" {
 			opts = append(opts, nats.UserInfoHandler(func() (string, string) {
@@ -313,7 +325,6 @@ func (cp *natsConnPool) getPooledConn(key string, cfg *NatsContext) (*pooledNats
 		if err != nil {
 			return nil, err
 		}
-		cp.logger.Infof("%s connected to NATS Deployment: %s", cfg.Name, nc.ConnectedAddr())
 
 		connection := &pooledNatsConn{
 			nc:  nc,

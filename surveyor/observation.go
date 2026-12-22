@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"github.com/fsnotify/fsnotify"
@@ -35,7 +36,9 @@ import (
 )
 
 type ServiceObsMetrics struct {
-	observationsGauge *Gauge
+	observationsGauge            *Gauge
+	observationListenerConnected *GaugeVec // collected by ServiceObsManager
+	observationFailedConfigs     *Gauge
 
 	observationsReceived        *CounterVec
 	serviceRequestStatus        *CounterVec
@@ -52,6 +55,19 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 		observationsGauge: newGauge(
 			prometheus.BuildFQName("nats", "latency", "observations_count"),
 			"Number of Service Latency listeners that are running",
+			constLabels,
+		),
+
+		observationListenerConnected: newGaugeVec(
+			prometheus.BuildFQName("nats", "latency", "observation_listener_connected"),
+			"Whether the connection of a Service Latency listener is connected (1) or not (0)",
+			constLabels,
+			[]string{"listener_id", "service"},
+		),
+
+		observationFailedConfigs: newGauge(
+			prometheus.BuildFQName("nats", "latency", "observation_failed_configs"),
+			"Number of Service Latency config files and directories that currently fail to load",
 			constLabels,
 		),
 
@@ -121,6 +137,7 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 	registry.MustRegister(metrics.responderRTT)
 	registry.MustRegister(metrics.systemRTT)
 	registry.MustRegister(metrics.observationsGauge)
+	registry.MustRegister(metrics.observationFailedConfigs)
 
 	return metrics
 }
@@ -129,6 +146,8 @@ func NewServiceObservationMetrics(registry *prometheus.Registry, constLabels pro
 func (s *ServiceObsMetrics) MetricInfos() []MetricInfo {
 	return []MetricInfo{
 		s.observationsGauge,
+		s.observationListenerConnected,
+		s.observationFailedConfigs,
 		s.observationsReceived,
 		s.serviceRequestStatus,
 		s.invalidObservationsReceived,
@@ -169,6 +188,9 @@ type ServiceObsConfig struct {
 	// optional provided interface for obtaining NATS connection
 	ConnProvider ConnProvider `json:"-"`
 	// unique identifier for set of NATS options, to permit reload on change
+	// required with NatsOpts that differ between configs: the options cannot be
+	// compared, so configs that are otherwise equal share a connection, even one
+	// that the server rejects
 	NatsOptsID string `json:"nats_opts_id"`
 	// nats options appended to base surveyor options
 	NatsOpts []nats.Option `json:"-"`
@@ -199,6 +221,8 @@ func (o *ServiceObsConfig) Validate() error {
 
 	if o.Topic == "" {
 		errs = append(errs, "topic is required")
+	} else if err := validateSubject("topic", o.Topic); err != nil {
+		errs = append(errs, err.Error())
 	}
 	if o.ExternalAccountConfig != nil {
 		topicTokens := strings.Split(o.Topic, ".")
@@ -213,6 +237,8 @@ func (o *ServiceObsConfig) Validate() error {
 		switch {
 		case o.ExternalAccountConfig.ServiceNamePosition < 0:
 			errs = append(errs, "external_account_config.service_name_position must be greater than 0")
+		case o.ExternalAccountConfig.ServiceNamePosition == 0:
+			// optional
 		case o.ExternalAccountConfig.ServiceNamePosition > len(topicTokens):
 			errs = append(errs, "external_account_config.service_name_position is greater than the number of tokens in the topic")
 		case topicTokens[o.ExternalAccountConfig.ServiceNamePosition-1] != "*":
@@ -297,6 +323,9 @@ func (o *serviceObsListener) natsContext() *NatsContext {
 		TLSKey:      o.config.TLSKey,
 		NatsOptsID:  o.config.NatsOptsID,
 		NatsOpts:    o.config.NatsOpts,
+		// nothing restarts a listener that failed to start, so keep connecting
+		// in the background
+		RetryOnFailedConnect: true,
 	}
 
 	// legacy Credentials field
@@ -339,6 +368,9 @@ func (o *serviceObsListener) Start() error {
 	o.sub = sub
 	o.metrics.observationsGauge.Inc()
 	o.logger.Infof("started service observation for id: %s, service name: %s, topic: %s", o.config.ID, o.config.ServiceName, o.config.Topic)
+	if !o.conn.IsConnected() {
+		o.logger.Warnf("service observation for id: %s, service name: %s is not connected yet, retrying in the background", o.config.ID, o.config.ServiceName)
+	}
 	return nil
 }
 
@@ -395,6 +427,26 @@ func (o *serviceObsListener) observationHandler(m *nats.Msg) {
 	}
 }
 
+// maxSubjectLen is the longest subject that fits in the control line of a
+// server with the default max_control_line, next to the two spaces and the
+// subscription id nats.go sends after it. A server does not announce its limit,
+// so a lower one is not covered.
+const maxSubjectLen = server.MAX_CONTROL_LINE_SIZE - len("  9223372036854775807")
+
+// validateSubject returns an error if subscribing to subject would close the
+// connection: the server answers an invalid or too long subject with an -ERR on
+// which nats.go closes it for good. Listeners with the same credentials share a
+// connection, so that would stop all of them.
+func validateSubject(name, subject string) error {
+	if len(subject) > maxSubjectLen {
+		return fmt.Errorf("%s is longer than %d bytes", name, maxSubjectLen)
+	}
+	if !server.IsValidSubject(subject) {
+		return fmt.Errorf("%s is not a valid subject", name)
+	}
+	return nil
+}
+
 func getTokenFromSubject(subject string, token int) (string, error) {
 	parts := strings.Split(subject, ".")
 	if token <= 0 || token > len(parts) {
@@ -428,6 +480,7 @@ type ServiceObsManager struct {
 	sync.Mutex
 	provider    ConnProvider
 	listenerMap map[string]*serviceObsListener
+	runs        int // counts calls of Start
 	logger      *logrus.Logger
 	metrics     *ServiceObsMetrics
 }
@@ -450,6 +503,7 @@ func (om *ServiceObsManager) Start() {
 	}
 
 	om.listenerMap = map[string]*serviceObsListener{}
+	om.runs++
 }
 
 // IsRunning returns true if the observation manager is running or false if it is stopped
@@ -467,10 +521,12 @@ func (om *ServiceObsManager) Stop() {
 		return
 	}
 
+	// all at once, as each may wait for nats.go to finish a dial
+	var wg sync.WaitGroup
 	for _, obs := range om.listenerMap {
-		obs.Stop()
+		wg.Go(obs.Stop)
 	}
-	om.metrics.observationsGauge.Set(0)
+	wg.Wait()
 	om.listenerMap = nil
 }
 
@@ -495,6 +551,13 @@ func (om *ServiceObsManager) ConfigMap() map[string]*ServiceObsConfig {
 // Set creates or updates an observation
 // if an observation exists with the same ID, it is updated
 // otherwise, a new observation is created
+//
+// Set returns nil even if the observation is not connected yet, because NATS is
+// unreachable, rejects the credentials or fails the TLS handshake: it keeps
+// connecting in the background. To get an error instead, add
+// nats.RetryOnFailedConnect(false) to NatsOpts, and set a NatsOptsID that only
+// configs with this option use. Without one, the observation may share the
+// connection of another config that is still retrying.
 func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	err := config.Validate()
 	if err != nil {
@@ -507,10 +570,11 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	om.Lock()
 	if om.listenerMap == nil {
 		om.Unlock()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
 	existingObs, found := om.listenerMap[config.ID]
+	runs := om.runs
 	om.Unlock()
 
 	if found && reflect.DeepEqual(config, existingObs.config) {
@@ -532,12 +596,15 @@ func (om *ServiceObsManager) Set(config *ServiceObsConfig) error {
 	}
 
 	om.Lock()
-	if om.listenerMap == nil {
+	// also if it was started again, as the config may be outdated
+	if om.listenerMap == nil || om.runs != runs {
 		om.Unlock()
 		obs.Stop()
-		return fmt.Errorf("observation manager is stopped; could not set observation for id: %s, service name: %s", config.ID, config.ServiceName)
+		return fmt.Errorf("observation %w; could not set observation for id: %s, service name: %s", errManagerStopped, config.ID, config.ServiceName)
 	}
 
+	// not the one from before Start, as another Set may have replaced it since
+	existingObs, found = om.listenerMap[config.ID]
 	om.listenerMap[config.ID] = obs
 	om.Unlock()
 
@@ -568,24 +635,45 @@ func (om *ServiceObsManager) Delete(id string) error {
 	return nil
 }
 
+// Describe implements prometheus.Collector.
+func (om *ServiceObsManager) Describe(ch chan<- *prometheus.Desc) {
+	ch <- om.metrics.observationListenerConnected.Desc()
+}
+
+// Collect implements prometheus.Collector, reporting whether each observation's
+// connection is connected.
+func (om *ServiceObsManager) Collect(ch chan<- prometheus.Metric) {
+	om.Lock()
+	listeners := make([]listenerConn, 0, len(om.listenerMap))
+	// listeners in the map are running, so their conn is set
+	for id, obs := range om.listenerMap {
+		listeners = append(listeners, listenerConn{obs.conn, id, obs.config.ServiceName})
+	}
+	om.Unlock()
+	collectConnected(ch, om.metrics.observationListenerConnected, listeners)
+}
+
 type serviceObsFSWatcher struct {
 	sync.Mutex
-	logger  *logrus.Logger
-	om      *ServiceObsManager
-	stopCh  chan struct{}
-	watcher *fsnotify.Watcher
+	logger       *logrus.Logger
+	om           *ServiceObsManager
+	stopCh       chan struct{}
+	watcher      *fsnotify.Watcher
+	configErrors *configErrors
 }
 
 func newServiceObservationFSWatcher(logger *logrus.Logger, om *ServiceObsManager) *serviceObsFSWatcher {
 	return &serviceObsFSWatcher{
-		logger: logger,
-		om:     om,
+		logger:       logger,
+		om:           om,
+		configErrors: newConfigErrors(om.metrics.observationFailedConfigs),
 	}
 }
 
 func (w *serviceObsFSWatcher) start() error {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 	if w.watcher != nil {
 		return nil
 	}
@@ -594,8 +682,23 @@ func (w *serviceObsFSWatcher) start() error {
 	if err != nil {
 		return err
 	}
-	stopCh := make(chan struct{}, 1)
 
+	w.watcher = watcher
+	w.stopCh = make(chan struct{}, 1)
+	return nil
+}
+
+// run handles the events since start, if that succeeded. It is called once the
+// directory is loaded, so that a file that changes meanwhile is not loaded
+// twice at the same time.
+func (w *serviceObsFSWatcher) run() {
+	w.Lock()
+	defer w.Unlock()
+	if w.watcher == nil {
+		return
+	}
+
+	watcher, stopCh := w.watcher, w.stopCh
 	go func() {
 		for {
 			select {
@@ -606,20 +709,24 @@ func (w *serviceObsFSWatcher) start() error {
 				if err := w.handleWatcherEvent(event); err != nil {
 					w.logger.Warn(err)
 				}
+			// Errors is unbuffered: fsnotify delivers no further events until an
+			// error is received or the watcher is closed
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				w.logger.Warnf("service observations filesystem watcher error: %v", err)
 			case <-stopCh:
 				return
 			}
 		}
 	}()
-
-	w.watcher = watcher
-	w.stopCh = stopCh
-	return nil
 }
 
 func (w *serviceObsFSWatcher) stop() {
 	w.Lock()
 	defer w.Unlock()
+	w.configErrors.reset()
 
 	if w.watcher == nil {
 		return
@@ -630,10 +737,13 @@ func (w *serviceObsFSWatcher) stop() {
 	w.watcher = nil
 }
 
+// startObservationsInDir logs entries that fail to load and continues the walk.
 func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			w.configErrors.record(path, err)
+			w.logger.Errorf("could not read observation path: %s, error: %v", path, err)
+			return nil
 		}
 
 		// skip directories starting with '..'
@@ -654,17 +764,41 @@ func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 			return nil
 		}
 
-		obs, err := NewServiceObservationConfigFromFile(path)
-		if err != nil {
-			return fmt.Errorf("could not create observation from path: %s, error: %v", path, err)
-		}
+		w.load(path)
+		return nil
+	}
+}
 
-		return w.om.Set(obs)
+// load starts or updates the observation configured in path, logging and
+// counting a failure.
+func (w *serviceObsFSWatcher) load(path string) {
+	config, err := NewServiceObservationConfigFromFile(path)
+	if err == nil {
+		err = w.om.Set(config)
+	}
+	if errors.Is(err, errManagerStopped) {
+		// surveyor stopped while the listener was connecting
+		return
+	}
+	w.configErrors.record(path, err)
+	if err != nil {
+		w.logger.Errorf("could not create observation from path: %s, error: %v", path, err)
 	}
 }
 
 func (w *serviceObsFSWatcher) handleWatcherEvent(event fsnotify.Event) error {
 	path := event.Name
+
+	// on macOS and BSD, fsnotify can report a deleted file as the creation of
+	// ".", or as the removal of a file without a name
+	if filepath.Clean(path) == "." {
+		return nil
+	}
+
+	// a renamed file or directory no longer fails to load under its old path
+	if event.Has(fsnotify.Rename) {
+		w.configErrors.forget(path)
+	}
 
 	switch {
 	case event.Has(fsnotify.Create):
@@ -708,15 +842,12 @@ func (w *serviceObsFSWatcher) handleWriteEvent(path string) error {
 		return nil
 	}
 
-	config, err := NewServiceObservationConfigFromFile(path)
-	if err != nil {
-		return fmt.Errorf("could not create observation from path: %s, error: %v", path, err)
-	}
-
-	return w.om.Set(config)
+	w.load(path)
+	return nil
 }
 
 func (w *serviceObsFSWatcher) handleRemoveEvent(path string) error {
+	w.configErrors.forget(path)
 	var removeIDs []string
 	configMap := w.om.ConfigMap()
 	dir := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)
