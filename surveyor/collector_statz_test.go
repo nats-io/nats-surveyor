@@ -2,6 +2,7 @@ package surveyor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -564,4 +565,38 @@ func TestPollTime(t *testing.T) {
 		t.Fatalf("Expected response from 3 servers:  %v\n", output)
 	}
 
+}
+
+func consumerNames(s server.StreamDetail) []string {
+	names := make([]string, 0, len(s.Consumer))
+	for _, c := range s.Consumer {
+		names = append(names, c.Name)
+	}
+	return names
+}
+
+func TestMergeStreamDetails(t *testing.T) {
+	from := &server.AccountDetail{Streams: []server.StreamDetail{
+		{Name: "A", Consumer: []*server.ConsumerInfo{{Name: "a1"}, {Name: "a2"}, {Name: "a3"}}},
+		{Name: "C", Consumer: []*server.ConsumerInfo{{Name: "c1"}}},
+	}}
+	to := &server.AccountDetail{Streams: []server.StreamDetail{
+		{Name: "B", Consumer: []*server.ConsumerInfo{{Name: "b1"}}},
+		{Name: "A", Consumer: []*server.ConsumerInfo{{Name: "a2"}, {Name: "a4"}}},
+	}}
+
+	mergeStreamDetails(context.Background(), from, to)
+
+	var names []string
+	for _, s := range to.Streams {
+		names = append(names, s.Name)
+	}
+	if want := []string{"B", "A", "C"}; !slices.Equal(names, want) {
+		t.Fatalf("streams: got %v, want %v", names, want)
+	}
+	for i, want := range [][]string{{"b1"}, {"a2", "a4", "a1", "a3"}, {"c1"}} {
+		if got := consumerNames(to.Streams[i]); !slices.Equal(got, want) {
+			t.Fatalf("stream %s consumers: got %v, want %v", to.Streams[i].Name, got, want)
+		}
+	}
 }
