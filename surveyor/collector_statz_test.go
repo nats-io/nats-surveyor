@@ -600,3 +600,70 @@ func TestMergeStreamDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestStatzCollector_JszStreamsStayOnTheirServer(t *testing.T) {
+	reply := func(name string, streams ...server.StreamDetail) *server.ServerAPIJszResponse {
+		return &server.ServerAPIJszResponse{
+			Server: &server.ServerInfo{ID: name, Name: name, Cluster: "C"},
+			Data: &server.JSInfo{AccountDetails: []*server.AccountDetail{
+				{Id: "ACC", Name: "ACC", Streams: streams},
+			}},
+		}
+	}
+	stream := func(name string, msgs uint64, consumers ...string) server.StreamDetail {
+		sd := server.StreamDetail{
+			Name:   name,
+			Config: &server.StreamConfig{Replicas: 1},
+			State:  server.StreamState{Msgs: msgs},
+		}
+		for _, c := range consumers {
+			sd.Consumer = append(sd.Consumer, &server.ConsumerInfo{Name: c, NumPending: msgs})
+		}
+		return sd
+	}
+
+	sc, err := NewStatzCollectorOpts(
+		WithStats(WithStatsBatch{JsStatzs: []*server.ServerAPIJszResponse{
+			reply("s1", stream("ORDERS", 10, "c1"), stream("SHARED", 1, "on-s1")),
+			reply("s2", stream("EVENTS", 20, "c2")),
+			reply("s3", stream("SHARED", 1, "on-s3")),
+		}}),
+		WithCollectJsz(CollectJszAll, false, []JszFilter{StreamTotalMessages, StreamConsumerCount, ConsumerNumPending}),
+	)
+	if err != nil {
+		t.Fatalf("error creating statz collector: %v", err)
+	}
+	output := gatherStatzCollectorMetrics(t, sc)
+
+	series := func(metric string, labels ...string) []string {
+		var got []string
+		for _, line := range strings.Split(output, "\n") {
+			if !strings.HasPrefix(line, metric+"{") {
+				continue
+			}
+			var values []string
+			for _, label := range labels {
+				_, rest, _ := strings.Cut(line, label+`="`)
+				value, _, _ := strings.Cut(rest, `"`)
+				values = append(values, value)
+			}
+			got = append(got, strings.Join(values, "/"))
+		}
+		slices.Sort(got)
+		return got
+	}
+
+	want := []string{"s1/ORDERS", "s1/SHARED", "s2/EVENTS", "s3/SHARED"}
+	if got := series("nats_stream_total_messages", "server_name", "stream"); !slices.Equal(got, want) {
+		t.Errorf("streams: got %v, want %v", got, want)
+	}
+	want = []string{"s1/ORDERS/c1", "s1/SHARED/on-s1", "s2/EVENTS/c2", "s3/SHARED/on-s3"}
+	if got := series("nats_consumer_num_pending", "server_name", "stream", "consumer_name"); !slices.Equal(got, want) {
+		t.Errorf("consumers: got %v, want %v", got, want)
+	}
+
+	// The account totals still cover the streams and consumers of every server.
+	if !strings.Contains(output, `nats_core_account_jetstream_stream_count{account="ACC",account_name="ACC"} 3`) {
+		t.Errorf("expected 3 streams in the account:\n%s", output)
+	}
+}
