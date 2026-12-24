@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/trace"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -852,18 +853,7 @@ func WithStats(batch WithStatsBatch) StatzCollectorOpt {
 		}
 
 		// Combine jsz account, stream, and consumer details from all stats
-		jsAccInfos := make(map[string]*server.AccountDetail)
-		for _, jsStat := range sc.jsStats {
-			for _, acc := range jsStat.Data.AccountDetails {
-				accInfo, ok := jsAccInfos[acc.Id]
-				if !ok {
-					jsAccInfos[acc.Id] = acc
-					continue
-				}
-				mergeStreamDetails(context.Background(), accInfo, acc)
-				jsAccInfos[acc.Id] = acc
-			}
-		}
+		jsAccInfos := mergeAccountDetails(context.Background(), sc.jsStats)
 
 		// Add jsz account details to accstatz
 		for accID, accDetail := range jsAccInfos {
@@ -1311,20 +1301,7 @@ func (sc *StatzCollector) getJSInfos(ctx context.Context, nc *nats.Conn) (map[st
 		}
 	}
 
-	jsAccInfos := make(map[string]*server.AccountDetail)
-	for _, jsStat := range jss {
-		for _, acc := range jsStat.Data.AccountDetails {
-			accInfo, ok := jsAccInfos[acc.Id]
-			if !ok {
-				jsAccInfos[acc.Id] = acc
-				continue
-			}
-			mergeStreamDetails(ctx, accInfo, acc)
-			jsAccInfos[acc.Id] = acc
-		}
-	}
-
-	return jsAccInfos, jss
+	return mergeAccountDetails(ctx, jss), jss
 }
 
 type accStatz struct {
@@ -1493,6 +1470,24 @@ func (sc *StatzCollector) getRaftz(ctx context.Context, nc *nats.Conn) ([]*raftS
 	}
 
 	return res, nil
+}
+
+// mergeAccountDetails combines the account details of all server replies by account ID.
+// It merges into copies: the replies are also used for the per-server metrics, so they
+// must keep only the streams and consumers of their own server.
+func mergeAccountDetails(ctx context.Context, stats []*jsStat) map[string]*server.AccountDetail {
+	merged := make(map[string]*server.AccountDetail)
+	for _, stat := range stats {
+		for _, acc := range stat.Data.AccountDetails {
+			accCopy := *acc
+			accCopy.Streams = slices.Clone(acc.Streams)
+			if prev, ok := merged[acc.Id]; ok {
+				mergeStreamDetails(ctx, prev, &accCopy)
+			}
+			merged[acc.Id] = &accCopy
+		}
+	}
+	return merged
 }
 
 // mergeStreamDetails merges from's streams into to by name. Lookups are indexed:
